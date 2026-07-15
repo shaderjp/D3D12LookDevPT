@@ -4,6 +4,8 @@ Documentation: English / [日本語](README.ja.md)
 
 D3D12LookDevPT is a Direct3D 12 / DXR look-development path tracing sandbox. Rasterization is used only for the swapchain copy and ImGui UI. Interactive profiles render the scene with a temporally reconstructed DXR pipeline, while selecting `reference_still` configures a separate progressive Baseline MIS path for an unclamped high-SPP reference.
 
+This project is being developed with OpenAI Codex and GPT-5.6 Sol.
+
 ## Preview
 
 ![D3D12LookDevPT rendering Bistro Exterior with Diagnostics / Stats showing the interactive_game profile, requested and active NRD REBLUR denoiser, secondary shading rate, GPU timings, and frame/history VRAM](images/screenshot007-bistro-exterior-quality-diagnostics.png)

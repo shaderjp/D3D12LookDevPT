@@ -4,6 +4,8 @@
 
 D3D12LookDevPT は、Direct3D 12 / DXR ベースの LookDev 用パストレーシング環境です。ラスタライズは swapchain への表示コピーと ImGui UI に限定しています。Interactive profile は時間再構成を含む DXR pipeline でシーンを描画し、`reference_still` を選択すると clamp しない高 SPP の Baseline MIS progressive path が別系統として設定されます。
 
+本プロジェクトは、OpenAI Codex および GPT-5.6 Sol を活用して開発を進めています。
+
 ## プレビュー
 
 ![Bistro Exterior を描画し、Diagnostics / Stats に interactive_game profile、要求・実効 NRD REBLUR、secondary shading rate、GPU timing、frame/history VRAM を表示した D3D12LookDevPT](images/screenshot007-bistro-exterior-quality-diagnostics.png)

@@ -36,8 +36,10 @@ imgui.ini
 !/imgui.ini
 imgui.user.ini
 ui.user.json
+/projects/startup.lookdevpt.json
 Assets/Models/**/*.gguf
 /dist/
+/benchmark-output/
 
 build/
 Build/
@@ -51,6 +53,8 @@ compile_commands.json
 vcpkg_installed/
 Testing/
 .cache/
+__pycache__/
+*.pyc
 
 ThirdParty/assimp/Build/
 ThirdParty/DirectXTex/DirectXTex/Bin/

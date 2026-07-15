@@ -3,6 +3,7 @@
 #include <DirectXMath.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +17,17 @@ namespace Bistro
     static constexpr uint32_t TextureSlotMetallic = 3;
     static constexpr uint32_t TextureSlotOcclusion = 4;
     static constexpr uint32_t TextureSlotEmissive = 5;
+
+    enum RtMaterialFeature : uint32_t
+    {
+        RtMaterialFeaturePackedOcclusionRoughnessMetallic = 1u << 0,
+        RtMaterialFeatureBaseColorTexture = 1u << 1,
+        RtMaterialFeatureNormalTexture = 1u << 2,
+        RtMaterialFeatureRoughnessTexture = 1u << 3,
+        RtMaterialFeatureMetallicTexture = 1u << 4,
+        RtMaterialFeatureOcclusionTexture = 1u << 5,
+        RtMaterialFeatureEmissiveTexture = 1u << 6,
+    };
 
     struct Vertex
     {
@@ -59,8 +71,11 @@ namespace Bistro
         float roughnessFactor = 0.48f;
         float metallicFactor = 0.0f;
         float occlusionStrength = 1.0f;
-        uint32_t packedOcclusionRoughnessMetallic = 0;
+        uint32_t materialFeatures = 0;
     };
+
+    static_assert(sizeof(RtMaterial) == 64, "RtMaterial must match the HLSL StructuredBuffer ABI.");
+    static_assert(offsetof(RtMaterial, materialFeatures) == 60, "RtMaterial material feature ABI offset changed.");
 
     struct RtGeometryRecord
     {
@@ -74,9 +89,20 @@ namespace Bistro
     {
         DirectX::XMFLOAT4 positionArea = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f);
         DirectX::XMFLOAT4 edge0Type = DirectX::XMFLOAT4(1.0f, 0.0f, 0.0f, 0.0f);
+        // edge1.w bit-packs a 16-bit Walker-alias acceptance threshold and a
+        // 16-bit alias index without increasing the GPU light record stride.
         DirectX::XMFLOAT4 edge1 = DirectX::XMFLOAT4(0.0f, 1.0f, 0.0f, 0.0f);
+        // RGB is analytic emitted radiance or a mesh importance estimate;
+        // W is the exact discrete selection PDF.
         DirectX::XMFLOAT4 radianceCdf = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f);
+        // Mesh emitters retain the exact geometry/primitive/material identity
+        // needed to evaluate their emissive texture at the sampled UV. Analytic
+        // lights use the all-ones sentinel and continue to use radianceCdf.rgb.
+        DirectX::XMUINT4 meshIdentity = DirectX::XMUINT4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
     };
+
+    static_assert(sizeof(RtLight) == 80, "RtLight must match the HLSL StructuredBuffer ABI.");
+    static_assert(offsetof(RtLight, meshIdentity) == 64, "RtLight mesh identity ABI offset changed.");
 
     struct LightBuildResult
     {

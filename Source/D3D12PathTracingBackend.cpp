@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "D3D12PathTracingBackend.h"
+#include "DenoiseSettingsJson.h"
+#include "ProjectPath.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -20,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -81,9 +84,11 @@ namespace
             ImGuiWindowFlags_NoNavFocus |
             ImGuiWindowFlags_NoBackground;
 
-        ImGui::Begin("D3D12LookDevPT DockSpace", nullptr, HostWindowFlags);
+        const bool dockSpaceVisible = ImGui::Begin("D3D12LookDevPT DockSpace", nullptr, HostWindowFlags);
         ImGui::PopStyleVar(3);
 
+        if (dockSpaceVisible)
+        {
         const ImGuiID dockspaceId = ImGui::GetID("D3D12LookDevPTMainDockSpaceV3");
         constexpr ImGuiDockNodeFlags DockspaceFlags = ImGuiDockNodeFlags_PassthruCentralNode;
 
@@ -122,13 +127,41 @@ namespace
         }
 
         ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), DockspaceFlags);
+        }
         ImGui::End();
     }
 
     constexpr UINT ImGuiDescriptorCount = 64;
     constexpr DXGI_FORMAT BackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    constexpr DXGI_FORMAT AccumulationFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    constexpr UINT RestirReservoirStride = sizeof(XMFLOAT4) * 2;
+    constexpr DXGI_FORMAT ReferenceAccumulationFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    constexpr DXGI_FORMAT SignalFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    constexpr UINT RestirReservoirStride = 24u; // sizeof(RTXDI_PackedDIReservoir)
+
+    // Mirrors RayPayload/ShadowPayload in PathTracingABI.hlsli. These host-side
+    // definitions turn accidental HLSL ABI growth into an explicit state-object
+    // edit instead of silently restoring the old 192-byte allocation.
+    struct PathPayloadAbi
+    {
+        XMFLOAT2 barycentrics;
+        float hitT;
+        float rayConeWidth;
+        float rayConeSpread;
+        UINT instanceIndex;
+        UINT geometryIndex;
+        UINT primitiveIndex;
+    };
+    struct ShadowPayloadAbi
+    {
+        UINT occluded;
+        float rayConeWidth;
+        float rayConeSpread;
+    };
+    static_assert(sizeof(PathPayloadAbi) == 32u);
+    static_assert(offsetof(PathPayloadAbi, hitT) == 8u);
+    static_assert(offsetof(PathPayloadAbi, primitiveIndex) == 28u);
+    static_assert(sizeof(ShadowPayloadAbi) == 12u);
+    static_assert(offsetof(ShadowPayloadAbi, rayConeSpread) == 8u);
+
     const wchar_t* RayGenShaderName = L"RayGen";
     const wchar_t* MissShaderName = L"Miss";
     const wchar_t* ShadowMissShaderName = L"ShadowMiss";
@@ -187,9 +220,13 @@ namespace
         "History Length", "Variance", "Motion Vector", "Disocclusion Mask", "Denoised Indirect",
         "Denoise Delta", "Reservoir Age", "Reservoir Validity", "GI Reservoir Weight",
         "DI Reservoir Weight", "GI Temporal Reuse", "DI Temporal Reuse", "GI Spatial Reuse",
-        "DI Spatial Reuse", "Direct Signal", "Indirect Signal", "Residual Signal", "Temporal Input",
-        "Temporal Output Detail", "A-Trous Output", "Reactive Mask", "History Match", "History Confidence"
+        "DI Spatial Reuse", "Diffuse Signal", "Specular Signal", "Emission / Sky", "Temporal Input",
+        "Temporal Output Detail", "A-Trous Output", "Reactive Mask", "History Match", "History Confidence",
+        "NRD World Normal", "NRD Roughness", "NRD Linear View-Z", "NRD 2.5D Motion",
+        "NRD Disocclusion / History", "NRD Input Validation", "TAA History Length",
+        "TAA History Acceptance"
     };
+    constexpr int DebugViewMax = static_cast<int>(_countof(DebugViewLabels)) - 1;
 
     std::string KeyFromLabel(const std::string& label)
     {
@@ -492,7 +529,7 @@ namespace
         case D3D12PathTracingBackend::JitterMode::Off:
             return "off";
         default:
-            return "stable16";
+            return "stable32";
         }
     }
 
@@ -505,15 +542,15 @@ namespace
         case D3D12PathTracingBackend::JitterMode::Off:
             return "Off";
         default:
-            return "Stable16";
+            return "Stable32";
         }
     }
 
     bool TryParseJitterMode(const std::string& name, D3D12PathTracingBackend::JitterMode& mode)
     {
-        if (name.empty() || name == "stable16" || name == "Stable16")
+        if (name.empty() || name == "stable32" || name == "Stable32" || name == "stable16" || name == "Stable16")
         {
-            mode = D3D12PathTracingBackend::JitterMode::Stable16;
+            mode = D3D12PathTracingBackend::JitterMode::Stable32;
             return true;
         }
         if (name == "halton" || name == "Halton")
@@ -533,6 +570,10 @@ namespace
     {
         switch (backend)
         {
+        case D3D12PathTracingBackend::DenoiseBackend::NrdReblur:
+            return "nrd_reblur";
+        case D3D12PathTracingBackend::DenoiseBackend::NrdRelax:
+            return "nrd_relax";
         case D3D12PathTracingBackend::DenoiseBackend::DlssRayReconstruction:
             return "dlss_rr";
         case D3D12PathTracingBackend::DenoiseBackend::Off:
@@ -546,6 +587,10 @@ namespace
     {
         switch (backend)
         {
+        case D3D12PathTracingBackend::DenoiseBackend::NrdReblur:
+            return "NRD REBLUR";
+        case D3D12PathTracingBackend::DenoiseBackend::NrdRelax:
+            return "NRD RELAX";
         case D3D12PathTracingBackend::DenoiseBackend::DlssRayReconstruction:
             return "DLSS Ray Reconstruction";
         case D3D12PathTracingBackend::DenoiseBackend::Off:
@@ -560,6 +605,16 @@ namespace
         if (name.empty() || name == "internal" || name == "Internal")
         {
             backend = D3D12PathTracingBackend::DenoiseBackend::Internal;
+            return true;
+        }
+        if (name == "nrd_reblur" || name == "nrd" || name == "reblur" || name == "NRD REBLUR")
+        {
+            backend = D3D12PathTracingBackend::DenoiseBackend::NrdReblur;
+            return true;
+        }
+        if (name == "nrd_relax" || name == "relax" || name == "NRD RELAX")
+        {
+            backend = D3D12PathTracingBackend::DenoiseBackend::NrdRelax;
             return true;
         }
         if (name == "dlss_rr" || name == "dlss" || name == "DLSS Ray Reconstruction")
@@ -651,6 +706,183 @@ namespace
         return result;
     }
 
+    std::string BenchmarkFormatName(DXGI_FORMAT format)
+    {
+        switch (format)
+        {
+        case DXGI_FORMAT_R8_UNORM: return "R8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+        case DXGI_FORMAT_R16_FLOAT: return "R16_FLOAT";
+        case DXGI_FORMAT_R16G16_FLOAT: return "R16G16_FLOAT";
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+        case DXGI_FORMAT_R32_UINT: return "R32_UINT";
+        case DXGI_FORMAT_R32_FLOAT: return "R32_FLOAT";
+        case DXGI_FORMAT_R32G32_UINT: return "R32G32_UINT";
+        case DXGI_FORMAT_R32G32_FLOAT: return "R32G32_FLOAT";
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return "R32G32B32A32_FLOAT";
+        default: return "DXGI_" + std::to_string(static_cast<unsigned>(format));
+        }
+    }
+
+    uint32_t BenchmarkFormatChannelCount(DXGI_FORMAT format)
+    {
+        switch (format)
+        {
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R32_FLOAT:
+            return 1;
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+            return 2;
+        default:
+            return 4;
+        }
+    }
+
+    void InitializeArtifactStatistics(
+        lookdevpt::benchmark::ArtifactStatistics& statistics,
+        uint32_t channelCount)
+    {
+        statistics = {};
+        statistics.available = true;
+        statistics.channelCount = channelCount;
+        statistics.channelMin.fill((std::numeric_limits<double>::max)());
+        statistics.channelMax.fill((std::numeric_limits<double>::lowest)());
+    }
+
+    void AccumulateArtifactPixel(
+        lookdevpt::benchmark::ArtifactStatistics& statistics,
+        const double values[4])
+    {
+        bool nonFinitePixel = false;
+        for (uint32_t channel = 0; channel < statistics.channelCount; ++channel)
+        {
+            if (!std::isfinite(values[channel]))
+            {
+                ++statistics.nonFiniteValueCount;
+                nonFinitePixel = true;
+                continue;
+            }
+            statistics.channelMin[channel] = (std::min)(statistics.channelMin[channel], values[channel]);
+            statistics.channelMax[channel] = (std::max)(statistics.channelMax[channel], values[channel]);
+        }
+        if (nonFinitePixel)
+        {
+            ++statistics.nonFinitePixelCount;
+        }
+    }
+
+    void FinalizeArtifactStatistics(lookdevpt::benchmark::ArtifactStatistics& statistics)
+    {
+        for (uint32_t channel = 0; channel < statistics.channelCount; ++channel)
+        {
+            if (statistics.channelMin[channel] == (std::numeric_limits<double>::max)())
+            {
+                // An entirely non-finite channel still has a valid count. Keep
+                // min/max JSON finite while the non-finite gate fails.
+                statistics.channelMin[channel] = 0.0;
+                statistics.channelMax[channel] = 0.0;
+            }
+        }
+    }
+
+    bool ComputeArtifactStatistics(
+        const DirectX::Image& image,
+        lookdevpt::benchmark::ArtifactStatistics& statistics,
+        std::string& diagnostics)
+    {
+        const uint32_t channelCount = BenchmarkFormatChannelCount(image.format);
+        InitializeArtifactStatistics(statistics, channelCount);
+
+        if (image.format == DXGI_FORMAT_R32_UINT)
+        {
+            for (size_t y = 0; y < image.height; ++y)
+            {
+                const uint32_t* row = reinterpret_cast<const uint32_t*>(image.pixels + y * image.rowPitch);
+                for (size_t x = 0; x < image.width; ++x)
+                {
+                    const double values[4] = { static_cast<double>(row[x]), 0.0, 0.0, 0.0 };
+                    AccumulateArtifactPixel(statistics, values);
+                }
+            }
+            FinalizeArtifactStatistics(statistics);
+            return true;
+        }
+        if (image.format == DXGI_FORMAT_R32G32_UINT)
+        {
+            for (size_t y = 0; y < image.height; ++y)
+            {
+                const uint32_t* row = reinterpret_cast<const uint32_t*>(image.pixels + y * image.rowPitch);
+                for (size_t x = 0; x < image.width; ++x)
+                {
+                    const double values[4] = { static_cast<double>(row[x * 2]), static_cast<double>(row[x * 2 + 1]), 0.0, 0.0 };
+                    AccumulateArtifactPixel(statistics, values);
+                }
+            }
+            FinalizeArtifactStatistics(statistics);
+            return true;
+        }
+        if (image.format == DXGI_FORMAT_R8_UNORM)
+        {
+            for (size_t y = 0; y < image.height; ++y)
+            {
+                const uint8_t* row = image.pixels + y * image.rowPitch;
+                for (size_t x = 0; x < image.width; ++x)
+                {
+                    const double values[4] = { static_cast<double>(row[x]) / 255.0, 0.0, 0.0, 0.0 };
+                    AccumulateArtifactPixel(statistics, values);
+                }
+            }
+            FinalizeArtifactStatistics(statistics);
+            return true;
+        }
+
+        DirectX::ScratchImage converted;
+        const DirectX::Image* floatImage = &image;
+        if (image.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+        {
+            const HRESULT convertResult = DirectX::Convert(
+                image,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DirectX::TEX_FILTER_DEFAULT,
+                0.0f,
+                converted);
+            if (FAILED(convertResult))
+            {
+                diagnostics = "Could not convert benchmark artifact for numeric validation.";
+                return false;
+            }
+            floatImage = converted.GetImage(0, 0, 0);
+        }
+        if (!floatImage)
+        {
+            diagnostics = "Benchmark artifact numeric validation image is missing.";
+            return false;
+        }
+
+        for (size_t y = 0; y < floatImage->height; ++y)
+        {
+            const float* row = reinterpret_cast<const float*>(floatImage->pixels + y * floatImage->rowPitch);
+            for (size_t x = 0; x < floatImage->width; ++x)
+            {
+                const double values[4] =
+                {
+                    static_cast<double>(row[x * 4]),
+                    static_cast<double>(row[x * 4 + 1]),
+                    static_cast<double>(row[x * 4 + 2]),
+                    static_cast<double>(row[x * 4 + 3]),
+                };
+                AccumulateArtifactPixel(statistics, values);
+            }
+        }
+        FinalizeArtifactStatistics(statistics);
+        return true;
+    }
+
     std::wstring Utf8ToWide(const std::string& text)
     {
         if (text.empty())
@@ -686,7 +918,7 @@ namespace
         return output;
     }
 
-    std::wstring McpSettingsPath()
+    std::wstring UserSettingsDirectory()
     {
         std::array<wchar_t, 32768> appData = {};
         size_t length = 0;
@@ -696,11 +928,37 @@ namespace
             const DWORD tempLength = GetTempPathW(static_cast<DWORD>(tempPath.size()), tempPath.data());
             if (tempLength > 0 && tempLength < tempPath.size())
             {
-                return (std::filesystem::path(tempPath.data()) / L"D3D12LookDevPT" / L"settings.json").wstring();
+                return (std::filesystem::path(tempPath.data()) / L"D3D12LookDevPT").wstring();
             }
-            return L"settings.json";
+            return L".";
         }
-        return (std::filesystem::path(appData.data()) / L"D3D12LookDevPT" / L"settings.json").wstring();
+        return (std::filesystem::path(appData.data()) / L"D3D12LookDevPT").wstring();
+    }
+
+    std::wstring McpSettingsPath()
+    {
+        return (std::filesystem::path(UserSettingsDirectory()) / L"settings.json").wstring();
+    }
+
+    std::wstring DefaultStartupSettingsPath()
+    {
+        return (std::filesystem::path(UserSettingsDirectory()) / L"startup.json").wstring();
+    }
+
+    std::wstring ResolveStartupPath(const std::string& text, const std::filesystem::path& baseDirectory)
+    {
+        const std::wstring wide = Utf8ToWide(text);
+        if (wide.empty())
+        {
+            return {};
+        }
+
+        std::filesystem::path path(wide);
+        if (path.is_relative() && !baseDirectory.empty())
+        {
+            path = baseDirectory / path;
+        }
+        return std::filesystem::absolute(path).wstring();
     }
 
     bool AllFinite(std::initializer_list<float> values)
@@ -918,6 +1176,34 @@ D3D12PathTracingBackend::D3D12PathTracingBackend(UINT width, UINT height, std::w
 
 void D3D12PathTracingBackend::OnInit()
 {
+    if (!m_benchmarkCommandLineValid)
+    {
+        throw std::invalid_argument(m_benchmarkDiagnostics.empty() ? "Invalid benchmark command line." : m_benchmarkDiagnostics);
+    }
+
+    m_rtxdiBackendRuntime.RefreshStatus();
+    m_rtxdiAvailable = m_rtxdiBackendRuntime.IsDiEvaluationReady();
+    LoadStartupSettings();
+    if (m_benchmarkOptions.enabled)
+    {
+        m_benchmarkHarness = std::make_unique<lookdevpt::benchmark::Harness>(m_benchmarkOptions);
+        if (!m_benchmarkHarness->Initialize(m_benchmarkDiagnostics))
+        {
+            throw std::runtime_error(m_benchmarkDiagnostics);
+        }
+        const uint64_t seed = m_benchmarkOptions.seed;
+        m_samplingSeed = static_cast<uint32_t>(seed) ^ static_cast<uint32_t>(seed >> 32u);
+        m_vsyncEnabled = false;
+        m_benchmarkFrameIndex = 0;
+        m_benchmarkRecordedFrameCount = 0;
+        m_completedBenchmarkMetrics.clear();
+        m_benchmarkFinished = false;
+        ResetRenderingHistory();
+        LogDiagnostic("Benchmark initialized: " + std::to_string(m_benchmarkHarness->TotalFrames()) + " total frames, fixed 1/60 timestep.");
+    }
+    // Benchmark mode affects the resource contract: Reference Still normally
+    // uses 1x1 guide placeholders, while benchmark artifact capture requires
+    // full-resolution AOVs. Initialize the harness before scene resources.
     LoadPipeline();
     LoadAssets();
     LoadMcpUserSettings();
@@ -983,6 +1269,7 @@ void D3D12PathTracingBackend::LoadPipeline()
     ThrowIfFailed(D3D12CreateDevice(hardwareAdapter.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&baseDevice)));
     ThrowIfFailed(baseDevice.As(&m_device));
     m_dlssBackendRuntime.SetD3DDevice(m_device.Get(), hardwareAdapter.Get(), m_width, m_height, m_dlssMode);
+    m_nrdBackendRuntime.Initialize(m_device.Get(), m_width, m_height, SelectedNrdMethod(), FrameCount);
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
     ThrowIfFailed(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)));
@@ -996,6 +1283,7 @@ void D3D12PathTracingBackend::LoadPipeline()
     queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ThrowIfFailed(m_device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_commandQueue)));
+    CreateGpuTimingResources();
 
     DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
     swapChainDesc.BufferCount = FrameCount;
@@ -1028,8 +1316,16 @@ void D3D12PathTracingBackend::LoadPipeline()
     ThrowIfFailed(m_device->CreateDescriptorHeap(&imguiHeapDesc, IID_PPV_ARGS(&m_imguiDescriptorHeap)));
     m_imguiDescriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    ThrowIfFailed(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_commandAllocator)));
-    ThrowIfFailed(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_commandAllocator.Get(), nullptr, IID_PPV_ARGS(&m_commandList)));
+    for (FrameContext& frameContext : m_frameContexts)
+    {
+        ThrowIfFailed(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frameContext.commandAllocator)));
+    }
+    ThrowIfFailed(m_device->CreateCommandList(
+        0,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        m_frameContexts[m_frameIndex].commandAllocator.Get(),
+        nullptr,
+        IID_PPV_ARGS(&m_commandList)));
     ThrowIfFailed(m_commandList->Close());
 
     ThrowIfFailed(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)));
@@ -1064,6 +1360,7 @@ void D3D12PathTracingBackend::Resize(UINT width, UINT height)
     }
 
     LogDiagnostic("Resize: " + std::to_string(width) + "x" + std::to_string(height));
+    InvalidateHistory(rb::FrameChangeMask::Resolution);
     WaitForPreviousFrame();
 
     for (UINT n = 0; n < FrameCount; ++n)
@@ -1082,6 +1379,7 @@ void D3D12PathTracingBackend::Resize(UINT width, UINT height)
     const UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     ThrowIfFailed(m_swapChain->ResizeBuffers(FrameCount, m_width, m_height, BackBufferFormat, flags));
     m_dlssBackendRuntime.UpdateMode(m_width, m_height, m_dlssMode);
+    m_nrdBackendRuntime.Resize(m_device.Get(), m_renderWidth, m_renderHeight);
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
     CreateRenderTargetViews();
     CreateGpuResourcesForCurrentScene();
@@ -1106,35 +1404,13 @@ void D3D12PathTracingBackend::LoadAssets()
     CreateGpuResourcesForCurrentScene();
     InitializeImGui();
 
-    if (!m_startupScenePath.empty())
-    {
-        std::string diagnostics;
-        LogDiagnostic(L"Startup scene load: " + m_startupScenePath);
-        if (!LoadScenePath(m_startupScenePath, diagnostics))
-        {
-            LogDiagnostic("Startup scene load failed: " + diagnostics);
-            m_sceneDiagnostics = diagnostics;
-        }
-        else
-        {
-            LogDiagnostic("Startup scene load succeeded: " + diagnostics);
-        }
-    }
-    if (!m_startupEnvironmentPath.empty())
-    {
-        std::string diagnostics;
-        LogDiagnostic(L"Startup environment load: " + m_startupEnvironmentPath);
-        if (!LoadEnvironmentPath(m_startupEnvironmentPath, diagnostics))
-        {
-            LogDiagnostic("Startup environment load failed: " + diagnostics);
-            m_projectDiagnostics = diagnostics;
-        }
-    }
+    ApplyStartupSettings();
 }
 
 void D3D12PathTracingBackend::CreateGpuResourcesForCurrentScene()
 {
     LogDiagnostic("CreateGpuResourcesForCurrentScene: begin.");
+    WaitForPreviousFrame();
     m_geometryRecords.clear();
     m_rtMaterials.clear();
     m_materialTextureIndices.clear();
@@ -1142,11 +1418,7 @@ void D3D12PathTracingBackend::CreateGpuResourcesForCurrentScene()
     m_uploadBuffers.clear();
 
     LogDiagnostic("CreateGpuResourcesForCurrentScene: building light list.");
-    Bistro::LightBuildResult lightBuild = Bistro::BuildLightList(m_scene);
-    m_lights = std::move(lightBuild.lights);
-    m_activeLightCount = lightBuild.activeLightCount;
-    m_emissiveTriangleLightCount = lightBuild.emissiveTriangleCount;
-    m_proceduralAreaLightCount = lightBuild.proceduralAreaCount;
+    RebuildLightList();
 
     m_geometryRecords.reserve(m_scene.draws.size());
     for (const Bistro::DrawItem& draw : m_scene.draws)
@@ -1159,14 +1431,19 @@ void D3D12PathTracingBackend::CreateGpuResourcesForCurrentScene()
         m_geometryRecords.push_back(record);
     }
 
-    if (m_sceneConstantBuffer && m_mappedSceneConstants)
+    for (FrameContext& frameContext : m_frameContexts)
     {
-        m_sceneConstantBuffer->Unmap(0, nullptr);
-        m_mappedSceneConstants = nullptr;
+        if (frameContext.sceneConstantBuffer && frameContext.mappedSceneConstants)
+        {
+            frameContext.sceneConstantBuffer->Unmap(0, nullptr);
+        }
+        frameContext.mappedSceneConstants = nullptr;
+        frameContext.sceneConstantBuffer.Reset();
     }
 
-    ThrowIfFailed(m_commandAllocator->Reset());
-    ThrowIfFailed(m_commandList->Reset(m_commandAllocator.Get(), nullptr));
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    ThrowIfFailed(frameContext.commandAllocator->Reset());
+    ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
 
     LogDiagnostic("CreateGpuResourcesForCurrentScene: descriptors/output/root signature.");
     CreateDescriptorHeap();
@@ -1194,6 +1471,65 @@ void D3D12PathTracingBackend::CreateGpuResourcesForCurrentScene()
     LogDiagnostic("CreateGpuResourcesForCurrentScene: complete.");
 }
 
+void D3D12PathTracingBackend::RequestGpuResourceRefresh(PendingGpuResourceRefresh refresh)
+{
+    if (static_cast<std::uint8_t>(refresh) > static_cast<std::uint8_t>(m_pendingGpuResourceRefresh))
+    {
+        m_pendingGpuResourceRefresh = refresh;
+    }
+}
+
+void D3D12PathTracingBackend::RebuildLightList()
+{
+    Bistro::LightBuildResult lightBuild = Bistro::BuildLightList(m_scene);
+    m_lights = std::move(lightBuild.lights);
+    m_activeLightCount = lightBuild.activeLightCount;
+    m_emissiveTriangleLightCount = lightBuild.emissiveTriangleCount;
+    m_proceduralAreaLightCount = lightBuild.proceduralAreaCount;
+}
+
+void D3D12PathTracingBackend::RefreshEditableGpuResources(bool reloadTextures, bool rebuildLights)
+{
+    LogDiagnostic(std::string("Selective GPU refresh: ") +
+        (reloadTextures ? "textures/material buffer" : "material buffer") +
+        (rebuildLights ? " + light list/buffer." : "."));
+
+    // Descriptor contents and resource ComPtrs can only be replaced once all
+    // in-flight frames have finished using them. Output/history textures,
+    // descriptor heap, root signatures, pipelines, constant buffers and ASes
+    // deliberately remain untouched.
+    WaitForPreviousFrame();
+    m_uploadBuffers.clear();
+
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    ThrowIfFailed(frameContext.commandAllocator->Reset());
+    ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
+
+    if (reloadTextures)
+    {
+        m_rtMaterials.clear();
+        m_materialTextureIndices.clear();
+        m_textures.clear();
+        CreateTextures();
+    }
+    else
+    {
+        CreateMaterialBuffer();
+    }
+
+    if (rebuildLights)
+    {
+        RebuildLightList();
+        CreateLightBuffer();
+    }
+
+    ThrowIfFailed(m_commandList->Close());
+    ID3D12CommandList* commandLists[] = { m_commandList.Get() };
+    m_commandQueue->ExecuteCommandLists(_countof(commandLists), commandLists);
+    WaitForPreviousFrame();
+    m_uploadBuffers.clear();
+}
+
 bool D3D12PathTracingBackend::LoadScenePath(const std::wstring& path, std::string& diagnostics)
 {
     LogDiagnostic(L"LoadScenePath: importing " + path);
@@ -1211,6 +1547,7 @@ bool D3D12PathTracingBackend::LoadScenePath(const std::wstring& path, std::strin
         WaitForPreviousFrame();
         LogDiagnostic("LoadScenePath: converting scene.");
         m_scene = ConvertImportedScene(imported.scene);
+        InvalidateHistory(rb::FrameChangeMask::Geometry);
         m_scenePath = path;
         m_sceneDiagnostics = imported.diagnostics;
         InitializeMaterialLookDevState(true);
@@ -1244,23 +1581,36 @@ bool D3D12PathTracingBackend::LoadScenePath(const std::wstring& path, std::strin
 
 bool D3D12PathTracingBackend::LoadEnvironmentPath(const std::wstring& path, std::string& diagnostics)
 {
-    if (!std::filesystem::exists(path))
+    if (!path.empty() && !std::filesystem::exists(path))
     {
         diagnostics = "Environment texture was not found.";
         return false;
     }
+    const std::wstring previousPath = m_environmentTexturePath;
+    const bool previousEnabled = m_environmentMapEnabled;
     try
     {
-        WaitForPreviousFrame();
         m_environmentTexturePath = path;
-        m_environmentMapEnabled = true;
-        CreateGpuResourcesForCurrentScene();
-        diagnostics = "Environment texture loaded.";
+        m_environmentMapEnabled = !path.empty();
+        InvalidateHistory(rb::FrameChangeMask::Hdri);
+        RefreshEditableGpuResources(true, false);
+        diagnostics = path.empty() ? "Environment texture cleared." : "Environment texture loaded.";
         m_projectDirty = true;
         return true;
     }
     catch (const std::exception& ex)
     {
+        m_environmentTexturePath = previousPath;
+        m_environmentMapEnabled = previousEnabled;
+        try
+        {
+            RefreshEditableGpuResources(true, false);
+        }
+        catch (const std::exception& rollbackException)
+        {
+            diagnostics = std::string(ex.what()) + " Environment rollback also failed: " + rollbackException.what();
+            return false;
+        }
         diagnostics = ex.what();
         return false;
     }
@@ -1284,8 +1634,12 @@ void D3D12PathTracingBackend::InitializeMaterialLookDevState(bool clearVariants)
 void D3D12PathTracingBackend::RebuildMaterialUsage()
 {
     m_materialUsage.assign(m_scene.materials.size(), {});
+    m_sceneSubmittedIndexCount = 0;
+    m_scenePrimitiveCount = 0;
     for (const Bistro::DrawItem& draw : m_scene.draws)
     {
+        m_sceneSubmittedIndexCount += draw.indexCount;
+        m_scenePrimitiveCount += draw.indexCount / 3u;
         if (draw.materialIndex >= m_materialUsage.size())
         {
             continue;
@@ -1344,6 +1698,29 @@ D3D12PathTracingBackend::MaterialSnapshot D3D12PathTracingBackend::CaptureMateri
     return snapshot;
 }
 
+bool D3D12PathTracingBackend::RequiresMaterialTextureReload(
+    const MaterialSnapshot& before,
+    const MaterialSnapshot& after)
+{
+    // Alpha coverage is baked into the base-color mip chain. Changing any
+    // part of its effective threshold therefore requires regenerating the
+    // texture resource even when the source path itself is unchanged.
+    return before.textures != after.textures
+        || before.alphaMasked != after.alphaMasked
+        || before.alphaCutoff != after.alphaCutoff
+        || before.baseColorFactor.w != after.baseColorFactor.w;
+}
+
+bool D3D12PathTracingBackend::RequiresMaterialBlasRebuild(
+    const MaterialSnapshot& before,
+    const MaterialSnapshot& after)
+{
+    // Opaque geometry bypasses AnyHit. The BLAS geometry flag therefore only
+    // changes when the alpha-mask mode itself changes; cutoff/factor edits
+    // merely regenerate coverage-preserving mips.
+    return before.alphaMasked != after.alphaMasked;
+}
+
 void D3D12PathTracingBackend::ApplyMaterialSnapshot(int materialIndex, const MaterialSnapshot& snapshot, bool useSnapshotTextureFlags)
 {
     if (materialIndex < 0 || static_cast<size_t>(materialIndex) >= m_scene.materials.size())
@@ -1351,6 +1728,7 @@ void D3D12PathTracingBackend::ApplyMaterialSnapshot(int materialIndex, const Mat
         return;
     }
     Bistro::Material& material = m_scene.materials[materialIndex];
+    const bool alphaModeChanged = material.alphaMasked != snapshot.alphaMasked;
     material.baseColorFactor = snapshot.baseColorFactor;
     material.emissiveFactor = snapshot.emissiveFactor;
     material.roughnessFactor = snapshot.roughnessFactor;
@@ -1365,6 +1743,7 @@ void D3D12PathTracingBackend::ApplyMaterialSnapshot(int materialIndex, const Mat
     {
         m_textureOverrideEnabled[materialIndex] = snapshot.textureOverrideEnabled;
     }
+    InvalidateHistory(alphaModeChanged ? rb::FrameChangeMask::Geometry : rb::FrameChangeMask::Material);
 }
 
 void D3D12PathTracingBackend::ResetMaterialToSource(int materialIndex)
@@ -1379,6 +1758,7 @@ void D3D12PathTracingBackend::ResetMaterialToSource(int materialIndex)
     {
         m_textureOverrideEnabled[materialIndex].fill(false);
     }
+    InvalidateHistory(rb::FrameChangeMask::Material);
 }
 
 bool D3D12PathTracingBackend::ValidateMaterialTexturePath(const std::wstring& path, std::string& diagnostics) const
@@ -1456,12 +1836,14 @@ bool D3D12PathTracingBackend::ApplyMaterialTextureOverride(int materialIndex, UI
     {
         m_textureOverrideEnabled[materialIndex][slot] = enableOverride;
     }
+    InvalidateHistory(rb::FrameChangeMask::Material);
     diagnostics = "Material texture accepted.";
     return true;
 }
 
 void D3D12PathTracingBackend::LoadMaterialPresets()
 {
+    ++m_mcpMaterialCatalogRevision;
     m_materialPresets.clear();
 
     auto addPreset = [&](const char* name, const char* category, const XMFLOAT4& baseColor, float roughness, float metallic)
@@ -1641,18 +2023,12 @@ bool D3D12PathTracingBackend::ApplyMaterialPreset(int materialIndex, size_t pres
         }
     }
 
+    const bool reloadTextures = RequiresMaterialTextureReload(before, snapshot);
+    const bool rebuildBlas = RequiresMaterialBlasRebuild(before, snapshot);
     ApplyMaterialSnapshot(materialIndex, snapshot, true);
-    try
-    {
-        CreateGpuResourcesForCurrentScene();
-    }
-    catch (const std::exception& ex)
-    {
-        ApplyMaterialSnapshot(materialIndex, before, true);
-        CreateGpuResourcesForCurrentScene();
-        diagnostics = ex.what();
-        return false;
-    }
+    RequestGpuResourceRefresh(rebuildBlas
+        ? PendingGpuResourceRefresh::FullScene
+        : (reloadTextures ? PendingGpuResourceRefresh::MaterialTextures : PendingGpuResourceRefresh::MaterialData));
     diagnostics = "Material preset applied.";
     return true;
 }
@@ -1667,9 +2043,11 @@ bool D3D12PathTracingBackend::SaveProjectToDisk(const std::wstring& path)
 
     XMFLOAT3 camera = m_camera.GetPosition();
     file << "{\n";
+    file << "  \"schemaVersion\": " << rb::DenoiseSettingsSchemaVersion << ",\n";
     file << "  \"scenePath\": \"" << cld::EscapeJson(WideToUtf8(m_scenePath)) << "\",\n";
     file << "  \"environmentPath\": \"" << cld::EscapeJson(WideToUtf8(m_environmentTexturePath)) << "\",\n";
     file << "  \"mode\": \"" << PathtracingModeName(m_mode) << "\",\n";
+    file << "  \"quality\": " << rb::QualitySettingsToJson(m_qualitySettings) << ",\n";
     file << "  \"camera\": {\"position\": [" << camera.x << ", " << camera.y << ", " << camera.z << "], \"yaw\": " << m_camera.GetYawRadians() << ", \"pitch\": " << m_camera.GetPitchRadians() << "},\n";
     file << "  \"lighting\": {\"direction\": [" << m_lightDirection[0] << ", " << m_lightDirection[1] << ", " << m_lightDirection[2] << "], \"intensity\": " << m_lightIntensity << "},\n";
     file << "  \"materials\": [\n";
@@ -1770,7 +2148,7 @@ bool D3D12PathTracingBackend::SaveProjectToDisk(const std::wstring& path)
          << ", \"temporalAlphaMin\": " << m_temporalAlphaMin << ", \"temporalAlphaMax\": " << m_temporalAlphaMax
          << ", \"historyClampSigma\": " << m_historyClampSigma << ", \"reactiveThreshold\": " << m_reactiveThreshold
          << ", \"specularHistoryScale\": " << m_specularHistoryScale
-         << ", \"spatialIterations\": " << m_denoiserSpatialIterations << ", \"atrousPasses\": " << m_atrousPassCount
+         << ", \"atrousPasses\": " << m_atrousPassCount
          << ", \"diffuseFilterStrength\": " << m_atrousDiffuseStrength << ", \"specularFilterStrength\": " << m_atrousSpecularStrength
          << ", \"varianceScale\": " << m_atrousVarianceScale
          << ", \"normalSigma\": " << m_denoiserNormalSigma << ", \"depthSigma\": " << m_denoiserDepthSigma
@@ -1808,23 +2186,52 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
             return false;
         }
 
+        // Projects written before schemaVersion existed are v1.  Keep exactly
+        // one migration window for denoise.spatialIterations, then require the
+        // v2 atrousPasses spelling in newly written projects.
+        const double schemaVersionValue = cld::JsonNumberOr(
+            root,
+            "schemaVersion",
+            static_cast<double>(rb::LegacySpatialIterationsSchemaVersion));
+        if (!std::isfinite(schemaVersionValue) || schemaVersionValue < 1.0 ||
+            schemaVersionValue > static_cast<double>(rb::DenoiseSettingsSchemaVersion) ||
+            std::floor(schemaVersionValue) != schemaVersionValue)
+        {
+            diagnostics = "Project schemaVersion is unsupported.";
+            return false;
+        }
+        const unsigned int projectSchemaVersion = static_cast<unsigned int>(schemaVersionValue);
+
+        std::string denoiseCompatibilityWarning;
+        const DenoiseBackend initialDenoiseBackend = m_denoiseBackend;
+
         const PathTracingMode loadedMode = PathtracingModeFromName(cld::JsonStringOr(root, "mode"), m_mode);
         const bool modeChanged = loadedMode != m_mode;
+        bool qualityResourcesChanged = false;
         m_mode = loadedMode;
 
-        const std::wstring scenePath = Utf8ToWide(cld::JsonStringOr(root, "scenePath"));
+        const std::filesystem::path projectFilePath(path);
+        const std::filesystem::path scenePath = rb::ResolveProjectAssetPath(
+            projectFilePath,
+            Utf8ToWide(cld::JsonStringOr(root, "scenePath")));
         if (!scenePath.empty())
         {
-            if (!LoadScenePath(scenePath, diagnostics))
+            if (!LoadScenePath(scenePath.wstring(), diagnostics))
             {
                 return false;
             }
         }
-        const std::wstring environmentPath = Utf8ToWide(cld::JsonStringOr(root, "environmentPath"));
-        if (!environmentPath.empty())
+        if (cld::FindMember(root, "environmentPath"))
         {
+            const std::filesystem::path environmentPath = rb::ResolveProjectAssetPath(
+                projectFilePath,
+                Utf8ToWide(cld::JsonStringOr(root, "environmentPath")));
             std::string envDiagnostics;
-            LoadEnvironmentPath(environmentPath, envDiagnostics);
+            if (!LoadEnvironmentPath(environmentPath.wstring(), envDiagnostics))
+            {
+                diagnostics = envDiagnostics;
+                return false;
+            }
         }
 
         bool materialOverridesChanged = false;
@@ -1942,6 +2349,7 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
                 m_materialVariants.push_back(std::move(variant));
             }
         }
+        ++m_mcpMaterialCatalogRevision;
 
         if (const cld::JsonValue* camera = cld::FindMember(root, "camera"))
         {
@@ -2016,6 +2424,8 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
                     return false;
                 }
                 m_denoiseBackend = backend;
+                WaitForPreviousFrame();
+                m_nrdBackendRuntime.UpdateMethod(m_device.Get(), SelectedNrdMethod());
             }
             if (const cld::JsonValue* dlssModeValue = cld::FindMember(*denoise, "dlssMode"))
             {
@@ -2041,8 +2451,17 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
             m_historyClampSigma = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "historyClampSigma", m_historyClampSigma)), 0.5f, 4.0f);
             m_reactiveThreshold = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "reactiveThreshold", m_reactiveThreshold)), 0.05f, 1.0f);
             m_specularHistoryScale = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "specularHistoryScale", m_specularHistoryScale)), 0.0f, 1.0f);
-            m_denoiserSpatialIterations = std::clamp(static_cast<int>(cld::JsonNumberOr(*denoise, "spatialIterations", m_denoiserSpatialIterations)), 0, 4);
-            m_atrousPassCount = std::clamp(static_cast<int>(cld::JsonNumberOr(*denoise, "atrousPasses", m_atrousPassCount)), 0, 5);
+            const rb::DenoiseAtrousPassesCompatibility atrousCompatibility =
+                rb::ResolveDenoiseAtrousPasses(
+                    *denoise,
+                    m_atrousPassCount,
+                    projectSchemaVersion <= rb::LegacySpatialIterationsSchemaVersion);
+            m_atrousPassCount = atrousCompatibility.atrousPasses;
+            if (atrousCompatibility.usedLegacySpatialIterations)
+            {
+                m_denoiserSpatialIterations = (std::min)(m_atrousPassCount, 4);
+            }
+            denoiseCompatibilityWarning = atrousCompatibility.warning;
             m_atrousDiffuseStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "diffuseFilterStrength", m_atrousDiffuseStrength)), 0.0f, 1.0f);
             m_atrousSpecularStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "specularFilterStrength", m_atrousSpecularStrength)), 0.0f, 1.0f);
             m_atrousVarianceScale = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "varianceScale", m_atrousVarianceScale)), 0.25f, 4.0f);
@@ -2052,9 +2471,23 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
             m_denoiserAlbedoSigma = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "albedoSigma", m_denoiserAlbedoSigma)), 0.05f, 1.0f);
             m_denoiserStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(*denoise, "strength", m_denoiserStrength)), 0.0f, 1.0f);
         }
+        if (const cld::JsonValue* quality = cld::FindMember(root, "quality"))
+        {
+            rb::QualitySettings parsedQuality;
+            if (!rb::TryParseQualitySettings(*quality, m_qualitySettings, parsedQuality, diagnostics))
+            {
+                return false;
+            }
+            qualityResourcesChanged =
+                parsedQuality.qualityProfile != m_qualitySettings.qualityProfile ||
+                parsedQuality.restirBackend != m_qualitySettings.restirBackend ||
+                parsedQuality.finalTaa != m_qualitySettings.finalTaa;
+            m_qualitySettings = parsedQuality;
+            ApplyQualitySettingsToRenderer();
+        }
         if (const cld::JsonValue* view = cld::FindMember(root, "view"))
         {
-            m_debugViewMode = std::clamp(static_cast<int>(cld::JsonNumberOr(*view, "debugView", m_debugViewMode)), 0, 40);
+            m_debugViewMode = std::clamp(static_cast<int>(cld::JsonNumberOr(*view, "debugView", m_debugViewMode)), 0, DebugViewMax);
             m_environmentMapEnabled = cld::JsonBoolOr(*view, "environmentEnabled", m_environmentMapEnabled);
             m_exposure = std::clamp(static_cast<float>(cld::JsonNumberOr(*view, "exposure", m_exposure)), -12.0f, 12.0f);
             m_gamma = std::clamp(static_cast<float>(cld::JsonNumberOr(*view, "gamma", m_gamma)), 0.8f, 4.0f);
@@ -2071,14 +2504,24 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
             m_selectedMaterial = std::clamp(static_cast<int>(cld::JsonNumberOr(*view, "selectedMaterial", m_selectedMaterial)), 0, (std::max)(0, static_cast<int>(m_scene.materials.size()) - 1));
         }
 
-        if (modeChanged || materialOverridesChanged)
+        if (modeChanged || qualityResourcesChanged || initialDenoiseBackend != m_denoiseBackend)
         {
             CreateGpuResourcesForCurrentScene();
+        }
+        else if (materialOverridesChanged)
+        {
+            InvalidateHistory(rb::FrameChangeMask::Material);
+            RefreshEditableGpuResources(true, true);
         }
         m_projectPath = path;
         m_projectDirty = false;
         ResetRenderingHistory();
         diagnostics = "Project loaded.";
+        if (!denoiseCompatibilityWarning.empty())
+        {
+            diagnostics += " " + denoiseCompatibilityWarning;
+            LogDiagnostic(denoiseCompatibilityWarning);
+        }
         m_projectDiagnostics = diagnostics;
         return true;
     }
@@ -2087,6 +2530,220 @@ bool D3D12PathTracingBackend::LoadProjectFromDisk(const std::wstring& path, std:
         diagnostics = ex.what();
         return false;
     }
+}
+
+void D3D12PathTracingBackend::LoadStartupSettings()
+{
+    if (m_startupSettingsPath.empty())
+    {
+        m_startupSettingsPath = DefaultStartupSettingsPath();
+    }
+    else
+    {
+        m_startupSettingsPath = std::filesystem::absolute(std::filesystem::path(m_startupSettingsPath)).wstring();
+    }
+
+    const std::filesystem::path settingsPath(m_startupSettingsPath);
+    std::ifstream file(settingsPath, std::ios::binary);
+    if (!file)
+    {
+        if (m_hasStartupSettingsPath)
+        {
+            m_startupDiagnostics = "Startup settings file was not found: " + WideToUtf8(m_startupSettingsPath);
+            LogDiagnostic(m_startupDiagnostics);
+        }
+        return;
+    }
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    try
+    {
+        const cld::JsonValue root = cld::JsonParser(buffer.str()).Parse();
+        if (root.type != cld::JsonValue::Type::Object)
+        {
+            m_startupDiagnostics = "Startup settings root must be an object.";
+            LogDiagnostic(m_startupDiagnostics);
+            return;
+        }
+
+        if (!cld::JsonBoolOr(root, "enabled", true))
+        {
+            m_startupDiagnostics = "Startup settings disabled: " + WideToUtf8(m_startupSettingsPath);
+            LogDiagnostic(m_startupDiagnostics);
+            return;
+        }
+
+        std::filesystem::path baseDirectory = settingsPath.parent_path();
+        const std::string baseDirectoryUtf8 = cld::JsonStringOr(root, "baseDirectory");
+        if (!baseDirectoryUtf8.empty())
+        {
+            std::filesystem::path configuredBase(Utf8ToWide(baseDirectoryUtf8));
+            if (configuredBase.is_relative())
+            {
+                configuredBase = baseDirectory / configuredBase;
+            }
+            baseDirectory = std::filesystem::absolute(configuredBase);
+        }
+
+        const std::wstring configuredProjectPath = ResolveStartupPath(cld::JsonStringOr(root, "projectPath"), baseDirectory);
+        const std::wstring configuredScenePath = ResolveStartupPath(cld::JsonStringOr(root, "scenePath"), baseDirectory);
+        const std::wstring configuredEnvironmentPath = ResolveStartupPath(cld::JsonStringOr(root, "environmentPath"), baseDirectory);
+        const bool configuredEnvironmentEnabled = cld::JsonBoolOr(root, "environmentEnabled", !configuredEnvironmentPath.empty());
+
+        if (!m_hasCommandLineProjectPath && !m_hasCommandLineScenePath)
+        {
+            m_startupProjectPath = configuredProjectPath;
+            m_startupScenePath = configuredScenePath;
+        }
+        if (!m_hasCommandLineEnvironmentPath)
+        {
+            m_startupEnvironmentPath = configuredEnvironmentEnabled ? configuredEnvironmentPath : std::wstring();
+        }
+
+        m_startupDiagnostics = "Startup settings loaded: " + WideToUtf8(m_startupSettingsPath);
+        LogDiagnostic(m_startupDiagnostics);
+    }
+    catch (const std::exception& ex)
+    {
+        m_startupDiagnostics = std::string("Startup settings ignored: ") + ex.what();
+        LogDiagnostic(m_startupDiagnostics);
+    }
+}
+
+void D3D12PathTracingBackend::ApplyStartupSettings()
+{
+    bool startupProjectLoaded = false;
+    if (!m_startupProjectPath.empty())
+    {
+        std::string diagnostics;
+        LogDiagnostic(L"Startup project load: " + m_startupProjectPath);
+        if (!LoadProjectFromDisk(m_startupProjectPath, diagnostics))
+        {
+            m_projectDiagnostics = diagnostics;
+            m_startupDiagnostics = "Startup project load failed: " + diagnostics;
+            LogDiagnostic(m_startupDiagnostics);
+        }
+        else
+        {
+            startupProjectLoaded = true;
+            m_startupDiagnostics = "Startup project loaded.";
+            LogDiagnostic("Startup project load succeeded: " + diagnostics);
+        }
+    }
+
+    if (!startupProjectLoaded && !m_startupScenePath.empty())
+    {
+        std::string diagnostics;
+        LogDiagnostic(L"Startup scene load: " + m_startupScenePath);
+        if (!LoadScenePath(m_startupScenePath, diagnostics))
+        {
+            m_sceneDiagnostics = diagnostics;
+            m_startupDiagnostics = "Startup scene load failed: " + diagnostics;
+            LogDiagnostic(m_startupDiagnostics);
+        }
+        else
+        {
+            m_startupDiagnostics = "Startup scene loaded.";
+            LogDiagnostic("Startup scene load succeeded: " + diagnostics);
+        }
+    }
+
+    if (!m_startupEnvironmentPath.empty())
+    {
+        std::string diagnostics;
+        LogDiagnostic(L"Startup environment load: " + m_startupEnvironmentPath);
+        if (!LoadEnvironmentPath(m_startupEnvironmentPath, diagnostics))
+        {
+            m_projectDiagnostics = diagnostics;
+            m_startupDiagnostics = "Startup environment load failed: " + diagnostics;
+            LogDiagnostic(m_startupDiagnostics);
+        }
+        else
+        {
+            LogDiagnostic("Startup environment load succeeded: " + diagnostics);
+        }
+    }
+}
+
+bool D3D12PathTracingBackend::SaveStartupSettingsToDisk()
+{
+    if (m_startupSettingsPath.empty())
+    {
+        m_startupSettingsPath = DefaultStartupSettingsPath();
+    }
+
+    const std::filesystem::path settingsPath(m_startupSettingsPath);
+    std::error_code ec;
+    std::filesystem::create_directories(settingsPath.parent_path(), ec);
+    if (ec)
+    {
+        m_startupDiagnostics = "Failed to create startup settings directory.";
+        m_projectDiagnostics = m_startupDiagnostics;
+        return false;
+    }
+
+    std::ofstream file(settingsPath, std::ios::binary);
+    if (!file)
+    {
+        m_startupDiagnostics = "Failed to save startup settings.";
+        m_projectDiagnostics = m_startupDiagnostics;
+        return false;
+    }
+
+    const std::wstring startupProjectPath = !m_projectDirty ? m_projectPath : std::wstring();
+    const std::wstring startupEnvironmentPath = m_environmentMapEnabled ? m_environmentTexturePath : std::wstring();
+    file << "{\n";
+    file << "  \"version\": 1,\n";
+    file << "  \"enabled\": true,\n";
+    file << "  \"projectPath\": \"" << cld::EscapeJson(WideToUtf8(startupProjectPath)) << "\",\n";
+    file << "  \"scenePath\": \"" << cld::EscapeJson(WideToUtf8(m_scenePath)) << "\",\n";
+    file << "  \"environmentPath\": \"" << cld::EscapeJson(WideToUtf8(startupEnvironmentPath)) << "\",\n";
+    file << "  \"environmentEnabled\": " << (m_environmentMapEnabled ? "true" : "false") << "\n";
+    file << "}\n";
+
+    m_startupDiagnostics = "Startup settings saved: " + WideToUtf8(m_startupSettingsPath);
+    m_projectDiagnostics = m_startupDiagnostics;
+    return true;
+}
+
+bool D3D12PathTracingBackend::DeleteStartupSettings()
+{
+    if (m_startupSettingsPath.empty())
+    {
+        m_startupSettingsPath = DefaultStartupSettingsPath();
+    }
+
+    const std::filesystem::path settingsPath(m_startupSettingsPath);
+    std::error_code ec;
+    const bool settingsFileExists = std::filesystem::exists(settingsPath, ec);
+    if (ec)
+    {
+        m_startupDiagnostics = "Failed to inspect startup settings.";
+        m_projectDiagnostics = m_startupDiagnostics;
+        return false;
+    }
+    if (!settingsFileExists)
+    {
+        m_startupDiagnostics = "No startup settings file to clear.";
+        m_projectDiagnostics = m_startupDiagnostics;
+        return true;
+    }
+
+    const bool removed = std::filesystem::remove(settingsPath, ec);
+    if (ec || !removed)
+    {
+        m_startupDiagnostics = "Failed to clear startup settings.";
+        m_projectDiagnostics = m_startupDiagnostics;
+        return false;
+    }
+
+    m_startupProjectPath.clear();
+    m_startupScenePath.clear();
+    m_startupEnvironmentPath.clear();
+    m_startupDiagnostics = "Startup settings cleared.";
+    m_projectDiagnostics = m_startupDiagnostics;
+    return true;
 }
 
 bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::JsonValue& params, std::string& diagnostics, bool validateOnly)
@@ -2111,6 +2768,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             return false;
         }
 
+        const bool hasEnvironmentPath = cld::FindMember(params, "environmentPath") != nullptr;
         const std::string environmentPathUtf8 = cld::JsonStringOr(params, "environmentPath");
         const std::wstring environmentPath = Utf8ToWide(environmentPathUtf8);
         if (!environmentPath.empty() && !std::filesystem::exists(environmentPath))
@@ -2125,7 +2783,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             {
                 return false;
             }
-            if (!environmentPath.empty() && !LoadEnvironmentPath(environmentPath, diagnostics))
+            if (hasEnvironmentPath && !LoadEnvironmentPath(environmentPath, diagnostics))
             {
                 return false;
             }
@@ -2146,13 +2804,63 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             return false;
         }
 
+        rb::CameraHistoryMode historyMode = rb::CameraHistoryMode::Auto;
+        if (const cld::JsonValue* historyModeValue = cld::FindMember(params, "historyMode"))
+        {
+            if (historyModeValue->type != cld::JsonValue::Type::String ||
+                !rb::TryParseCameraHistoryMode(historyModeValue->string, historyMode))
+            {
+                diagnostics = "Camera historyMode is invalid.";
+                return false;
+            }
+        }
+
         if (!validateOnly)
         {
             m_camera.Reset(XMFLOAT3(position[0], position[1], position[2]), yaw, pitch);
-            ResetRenderingHistory();
+            if (historyMode == rb::CameraHistoryMode::Reset)
+            {
+                InvalidateHistory(rb::FrameChangeMask::CameraCut);
+            }
+            else
+            {
+                m_forcePreserveCameraHistoryOnce = historyMode == rb::CameraHistoryMode::Preserve;
+                InvalidateHistory(rb::FrameChangeMask::CameraMotion);
+            }
             m_projectDirty = true;
         }
         diagnostics = "Camera settings accepted.";
+        return true;
+    }
+    if (method == "set_quality")
+    {
+        rb::QualitySettings parsedQuality;
+        if (!rb::TryParseQualitySettings(params, m_qualitySettings, parsedQuality, diagnostics))
+        {
+            return false;
+        }
+        if (!validateOnly)
+        {
+            const bool restirBackendChanged = parsedQuality.restirBackend != m_qualitySettings.restirBackend;
+            const bool qualityProfileChanged = parsedQuality.qualityProfile != m_qualitySettings.qualityProfile;
+            const bool finalTaaResourcesChanged = parsedQuality.finalTaa != m_qualitySettings.finalTaa;
+            const DenoiseBackend previousDenoiseBackend = m_denoiseBackend;
+            m_qualitySettings = parsedQuality;
+            ApplyQualitySettingsToRenderer();
+            const bool denoiseBackendChanged = previousDenoiseBackend != m_denoiseBackend;
+            rb::FrameChangeMask qualityChanges = rb::FrameChangeMask::Backend;
+            if (qualityProfileChanged)
+            {
+                qualityChanges |= rb::FrameChangeMask::QualityProfile;
+            }
+            InvalidateHistory(qualityChanges);
+            if (restirBackendChanged || qualityProfileChanged || denoiseBackendChanged || finalTaaResourcesChanged)
+            {
+                CreateGpuResourcesForCurrentScene();
+            }
+            m_projectDirty = true;
+        }
+        diagnostics = "Quality settings accepted.";
         return true;
     }
     if (method == "set_material")
@@ -2245,15 +2953,19 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
         if (!validateOnly)
         {
             const MaterialSnapshot before = CaptureMaterialSnapshot(materialIndex);
+            const bool reloadTextures = RequiresMaterialTextureReload(before, next);
+            const bool rebuildBlas = RequiresMaterialBlasRebuild(before, next);
             ApplyMaterialSnapshot(materialIndex, next, true);
             try
             {
-                CreateGpuResourcesForCurrentScene();
+                if (rebuildBlas) CreateGpuResourcesForCurrentScene();
+                else RefreshEditableGpuResources(reloadTextures, true);
             }
             catch (const std::exception& ex)
             {
                 ApplyMaterialSnapshot(materialIndex, before, true);
-                CreateGpuResourcesForCurrentScene();
+                if (rebuildBlas) CreateGpuResourcesForCurrentScene();
+                else RefreshEditableGpuResources(reloadTextures, true);
                 diagnostics = ex.what();
                 return false;
             }
@@ -2297,12 +3009,12 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             }
             try
             {
-                CreateGpuResourcesForCurrentScene();
+                RefreshEditableGpuResources(true, true);
             }
             catch (const std::exception& ex)
             {
                 ApplyMaterialSnapshot(materialIndex, before, true);
-                CreateGpuResourcesForCurrentScene();
+                RefreshEditableGpuResources(true, true);
                 diagnostics = ex.what();
                 return false;
             }
@@ -2321,8 +3033,11 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
         }
         if (!validateOnly)
         {
+            const MaterialSnapshot before = CaptureMaterialSnapshot(materialIndex);
             ResetMaterialToSource(materialIndex);
-            CreateGpuResourcesForCurrentScene();
+            const MaterialSnapshot after = CaptureMaterialSnapshot(materialIndex);
+            if (RequiresMaterialBlasRebuild(before, after)) CreateGpuResourcesForCurrentScene();
+            else RefreshEditableGpuResources(true, true);
             m_projectDirty = true;
         }
         diagnostics = "Material reset accepted.";
@@ -2356,6 +3071,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             {
                 *it = std::move(variant);
             }
+            ++m_mcpMaterialCatalogRevision;
             m_projectDirty = true;
         }
         diagnostics = "Material variant saved.";
@@ -2388,6 +3104,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             if (!validateOnly)
             {
                 m_materialVariants.erase(it);
+                ++m_mcpMaterialCatalogRevision;
                 m_projectDirty = true;
             }
             diagnostics = "Material variant deleted.";
@@ -2403,15 +3120,19 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
         if (!validateOnly)
         {
             const MaterialSnapshot before = CaptureMaterialSnapshot(applyIndex);
+            const bool reloadTextures = RequiresMaterialTextureReload(before, it->snapshot);
+            const bool rebuildBlas = RequiresMaterialBlasRebuild(before, it->snapshot);
             ApplyMaterialSnapshot(applyIndex, it->snapshot, true);
             try
             {
-                CreateGpuResourcesForCurrentScene();
+                if (rebuildBlas) CreateGpuResourcesForCurrentScene();
+                else RefreshEditableGpuResources(reloadTextures, true);
             }
             catch (const std::exception& ex)
             {
                 ApplyMaterialSnapshot(applyIndex, before, true);
-                CreateGpuResourcesForCurrentScene();
+                if (rebuildBlas) CreateGpuResourcesForCurrentScene();
+                else RefreshEditableGpuResources(reloadTextures, true);
                 diagnostics = ex.what();
                 return false;
             }
@@ -2434,9 +3155,14 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
         }
         if (!validateOnly)
         {
+            const bool renderedViewChanged = focusMode != m_materialFocusMode ||
+                (focusMode != MaterialFocusMode::Normal && selected != m_selectedMaterial);
             m_selectedMaterial = selected;
             m_materialFocusMode = focusMode;
-            ResetAccumulation();
+            if (renderedViewChanged)
+            {
+                InvalidateHistory(rb::FrameChangeMask::View);
+            }
             m_projectDirty = true;
         }
         diagnostics = "Material view settings accepted.";
@@ -2524,7 +3250,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_emissiveLightIntensity = emissiveIntensity;
             m_proceduralLightsEnabled = cld::JsonBoolOr(params, "proceduralAreaLights", m_proceduralLightsEnabled);
             m_proceduralLightIntensity = areaLightIntensity;
-            ResetRenderingHistory();
+            InvalidateHistory(rb::FrameChangeMask::Light);
             m_projectDirty = true;
         }
         diagnostics = "Lighting settings accepted.";
@@ -2562,13 +3288,10 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_maxAdaptiveSamplesPerPixel = maxAdaptiveSpp;
             m_adaptiveVarianceThreshold = varianceThreshold;
             m_adaptiveDisocclusionBoost = disocclusionBoost;
+            InvalidateHistory(rb::FrameChangeMask::Backend);
             if (modeChanged)
             {
                 CreateGpuResourcesForCurrentScene();
-            }
-            else
-            {
-                ResetRenderingHistory();
             }
             m_projectDirty = true;
         }
@@ -2605,7 +3328,7 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_reservoirValidation = cld::JsonBoolOr(params, "reservoirValidation", m_reservoirValidation);
             m_restirGiValidationRay = cld::JsonBoolOr(params, "giValidationRay", m_restirGiValidationRay);
             m_reservoirMaxAge = reservoirMaxAge;
-            ResetRenderingHistory();
+            InvalidateHistory(rb::FrameChangeMask::Backend);
             m_projectDirty = true;
         }
         diagnostics = "ReSTIR settings accepted.";
@@ -2670,17 +3393,18 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
         const float albedoSigma = static_cast<float>(cld::JsonNumberOr(params, "albedoSigma", m_denoiserAlbedoSigma));
         const float movingJitterScale = static_cast<float>(cld::JsonNumberOr(params, "movingJitterScale", m_movingJitterScale));
         const float maxHistoryFrames = static_cast<float>(cld::JsonNumberOr(params, "maxHistoryFrames", m_reconstructionMaxHistoryFrames));
-        const float spatialIterations = static_cast<float>(cld::JsonNumberOr(params, "spatialIterations", m_denoiserSpatialIterations));
-        const float atrousPasses = static_cast<float>(cld::JsonNumberOr(params, "atrousPasses", m_atrousPassCount));
+        const rb::DenoiseAtrousPassesCompatibility atrousCompatibility =
+            rb::ResolveDenoiseAtrousPasses(params, m_atrousPassCount);
         if (!AllFinite({ strength, temporalAlphaMin, temporalAlphaMax, historyClampSigma, reactiveThreshold, specularHistoryScale,
             diffuseFilterStrength, specularFilterStrength, varianceScale, normalSigma, depthSigma, luminanceSigma, albedoSigma,
-            movingJitterScale, maxHistoryFrames, spatialIterations, atrousPasses }))
+            movingJitterScale, maxHistoryFrames }))
         {
             diagnostics = "Denoise settings contain non-finite values.";
             return false;
         }
         if (!validateOnly)
         {
+            const bool denoiseBackendChanged = denoiseBackend != m_denoiseBackend;
             if (hasPreset)
             {
                 ApplyNoisePreset(preset);
@@ -2695,6 +3419,8 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_dlssMode = dlssMode;
             m_dlssEnabledWhenAvailable = cld::JsonBoolOr(params, "dlssEnabledWhenAvailable", m_dlssEnabledWhenAvailable);
             m_dlssBackendRuntime.UpdateMode(m_width, m_height, m_dlssMode);
+            WaitForPreviousFrame();
+            m_nrdBackendRuntime.UpdateMethod(m_device.Get(), SelectedNrdMethod());
             m_splitSignalDenoise = cld::JsonBoolOr(params, "splitSignalDenoise", m_splitSignalDenoise);
             m_realtimeReconstruction = cld::JsonBoolOr(params, "realtimeReconstruction", m_realtimeReconstruction);
             m_cameraJitter = cld::JsonBoolOr(params, "cameraJitter", m_cameraJitter);
@@ -2707,8 +3433,11 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_historyClampSigma = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "historyClampSigma", m_historyClampSigma)), 0.5f, 4.0f);
             m_reactiveThreshold = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "reactiveThreshold", m_reactiveThreshold)), 0.05f, 1.0f);
             m_specularHistoryScale = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "specularHistoryScale", m_specularHistoryScale)), 0.0f, 1.0f);
-            m_denoiserSpatialIterations = std::clamp(static_cast<int>(cld::JsonNumberOr(params, "spatialIterations", m_denoiserSpatialIterations)), 0, 4);
-            m_atrousPassCount = std::clamp(static_cast<int>(cld::JsonNumberOr(params, "atrousPasses", m_atrousPassCount)), 0, 5);
+            m_atrousPassCount = atrousCompatibility.atrousPasses;
+            if (atrousCompatibility.usedLegacySpatialIterations)
+            {
+                m_denoiserSpatialIterations = (std::min)(m_atrousPassCount, 4);
+            }
             m_atrousDiffuseStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "diffuseFilterStrength", m_atrousDiffuseStrength)), 0.0f, 1.0f);
             m_atrousSpecularStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "specularFilterStrength", m_atrousSpecularStrength)), 0.0f, 1.0f);
             m_atrousVarianceScale = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "varianceScale", m_atrousVarianceScale)), 0.25f, 4.0f);
@@ -2719,7 +3448,9 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             m_denoiserStrength = std::clamp(static_cast<float>(cld::JsonNumberOr(params, "strength", m_denoiserStrength)), 0.0f, 1.0f);
             if (cld::JsonBoolOr(params, "resetHistory", true))
             {
-                ResetRenderingHistory();
+                InvalidateHistory(denoiseBackendChanged
+                    ? rb::FrameChangeMask::Backend
+                    : rb::FrameChangeMask::DenoiserSettings);
             }
             else
             {
@@ -2729,27 +3460,47 @@ bool D3D12PathTracingBackend::ApplyAction(const std::string& method, const cld::
             {
                 m_dlssBackendRuntime.ResetHistory();
             }
+            if (cld::JsonBoolOr(params, "resetNrd", false))
+            {
+                m_nrdBackendRuntime.ResetHistory();
+            }
+            if (denoiseBackendChanged)
+            {
+                // Backend-specific histories are allocated exclusively. Rebuild
+                // the resource graph only when the selected backend changes.
+                CreateGpuResourcesForCurrentScene();
+            }
             m_projectDirty = true;
         }
         diagnostics = "Denoise settings accepted.";
+        if (!atrousCompatibility.warning.empty())
+        {
+            diagnostics += " " + atrousCompatibility.warning;
+            if (!validateOnly)
+            {
+                LogDiagnostic(atrousCompatibility.warning);
+            }
+        }
         return true;
     }
     if (method == "set_view")
     {
-        const int debugView = std::clamp(static_cast<int>(cld::JsonNumberOr(params, "debugView", m_debugViewMode)), 0, 40);
+        const int debugView = std::clamp(static_cast<int>(cld::JsonNumberOr(params, "debugView", m_debugViewMode)), 0, DebugViewMax);
         const bool changesEnvironment = cld::FindMember(params, "environmentEnabled") != nullptr;
         if (!validateOnly)
         {
+            const bool debugContractChanged = debugView != m_debugViewMode ||
+                cld::JsonBoolOr(params, "normalMapYFlip", m_debugNormalMapYFlip) != m_debugNormalMapYFlip;
             m_debugViewMode = debugView;
             m_debugNormalMapYFlip = cld::JsonBoolOr(params, "normalMapYFlip", m_debugNormalMapYFlip);
             m_environmentMapEnabled = cld::JsonBoolOr(params, "environmentEnabled", m_environmentMapEnabled);
             if (changesEnvironment)
             {
-                ResetRenderingHistory();
+                InvalidateHistory(rb::FrameChangeMask::Light);
             }
-            else
+            else if (debugContractChanged)
             {
-                ResetAccumulation();
+                InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
             }
             m_projectDirty = true;
         }
@@ -2860,7 +3611,7 @@ mcp::ToolResult D3D12PathTracingBackend::CallMcpTool(const std::string& name, co
         const std::string actionMethod = name.substr(std::char_traits<char>::length(prefix));
         if (actionMethod == "set_scene" || actionMethod == "set_camera" || actionMethod == "set_material" ||
             actionMethod == "set_lighting" || actionMethod == "set_path_tracing" || actionMethod == "set_restir" ||
-            actionMethod == "set_denoise" || actionMethod == "set_view" || actionMethod == "set_material_texture" ||
+            actionMethod == "set_denoise" || actionMethod == "set_quality" || actionMethod == "set_view" || actionMethod == "set_material_texture" ||
             actionMethod == "reset_material" || actionMethod == "save_material_variant" || actionMethod == "apply_material_variant" ||
             actionMethod == "delete_material_variant" || actionMethod == "set_material_view" || actionMethod == "set_color_management")
         {
@@ -3141,6 +3892,12 @@ void D3D12PathTracingBackend::StartMcpServer()
     if (m_mcpServer.Start(settings, this))
     {
         m_mcpUiDiagnostics = "MCP server started.";
+        // Populate every resource once before the server handles its first
+        // read, then let the normal 30/10 Hz and revision throttles take over.
+        m_mcpStaticSnapshotsValid = false;
+        m_mcpNextStateSnapshot = {};
+        m_mcpNextStatsSnapshot = {};
+        UpdateMcpSnapshots();
     }
     else
     {
@@ -3216,13 +3973,13 @@ mcp::CommandResult D3D12PathTracingBackend::ExecuteMcpCommand(const mcp::Command
         }
         if (request.actionMethod == "__reset_reservoirs")
         {
-            ResetRenderingHistory();
+            InvalidateHistory(rb::FrameChangeMask::Backend);
             return finish(true, "Reservoirs and rendering history reset.", "{\"ok\":true,\"diagnostics\":\"Reservoirs and rendering history reset.\",\"stats\":" + BuildMcpStatsJson() + "}");
         }
         if (request.actionMethod == "__reset_camera_view")
         {
             ResetCameraView();
-            ResetRenderingHistory();
+            InvalidateHistory(rb::FrameChangeMask::CameraCut);
             m_projectDirty = true;
             return finish(true, "Camera view reset.", "{\"ok\":true,\"diagnostics\":\"Camera view reset.\",\"state\":" + BuildMcpStateJson() + "}");
         }
@@ -3498,14 +4255,14 @@ mcp::CommandResult D3D12PathTracingBackend::ExecuteMcpCommand(const mcp::Command
             for (int view : views)
             {
                 m_debugViewMode = view;
-                ResetAccumulation();
+                InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
                 std::string renderDiagnostics;
                 if (!RenderPathTracingOutputForCapture(renderDiagnostics))
                 {
                     if (restoreView)
                     {
                         m_debugViewMode = originalView;
-                        ResetAccumulation();
+                        InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
                     }
                     return finish(false, renderDiagnostics, "{\"ok\":false,\"diagnostics\":\"" + cld::EscapeJson(renderDiagnostics) + "\"}");
                 }
@@ -3516,7 +4273,7 @@ mcp::CommandResult D3D12PathTracingBackend::ExecuteMcpCommand(const mcp::Command
                     if (restoreView)
                     {
                         m_debugViewMode = originalView;
-                        ResetAccumulation();
+                        InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
                     }
                     return finish(false, captureDiagnostics, "{\"ok\":false,\"diagnostics\":\"" + cld::EscapeJson(captureDiagnostics) + "\"}");
                 }
@@ -3531,7 +4288,7 @@ mcp::CommandResult D3D12PathTracingBackend::ExecuteMcpCommand(const mcp::Command
             if (restoreView)
             {
                 m_debugViewMode = originalView;
-                ResetAccumulation();
+                InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
             }
             std::ostringstream json;
             json << "{\"ok\":true,\"diagnostics\":\"" << diagnostics << "\",\"captures\":[";
@@ -3579,23 +4336,77 @@ void D3D12PathTracingBackend::ProcessMcpCommands()
 
 void D3D12PathTracingBackend::UpdateMcpSnapshots()
 {
-    const std::string stateJson = BuildMcpStateJson();
-    const std::string statsJson = BuildMcpStatsJson();
-    const std::string materialsJson = BuildMcpMaterialsJson();
-    const std::string diagnosticsJson = BuildMcpDiagnosticsJson();
-    const std::string projectJson = BuildMcpProjectJson();
-    const std::string sceneSummaryJson = BuildMcpSceneSummaryJson();
-    const std::string variantsJson = BuildMaterialVariantsJson();
-    const std::string presetsJson = BuildMaterialPresetsJson();
+    // Snapshot construction is intentionally disabled with the server off.
+    // In a Bistro scene the material resource alone is hundreds of KiB and
+    // used to perform hundreds of filesystem probes every rendered frame.
+    if (!m_mcpServer.IsRunning())
+    {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool force = !m_mcpStaticSnapshotsValid;
+    const bool updateState = force || now >= m_mcpNextStateSnapshot;
+    const bool updateStats = force || now >= m_mcpNextStatsSnapshot;
+    const rb::FrameRevisions& revisions = m_frameState.revisions;
+    const bool revisionChanged = force ||
+        revisions.scene != m_mcpSnapshotRevisions.scene ||
+        revisions.geometry != m_mcpSnapshotRevisions.geometry ||
+        revisions.material != m_mcpSnapshotRevisions.material ||
+        revisions.light != m_mcpSnapshotRevisions.light ||
+        revisions.hdri != m_mcpSnapshotRevisions.hdri ||
+        revisions.backend != m_mcpSnapshotRevisions.backend ||
+        revisions.qualityProfile != m_mcpSnapshotRevisions.qualityProfile ||
+        m_projectDirty != m_mcpSnapshotProjectDirty ||
+        m_mcpMaterialCatalogRevision != m_mcpSnapshotMaterialCatalogRevision;
+
+    std::string stateJson;
+    std::string statsJson;
+    std::string materialsJson;
+    std::string diagnosticsJson;
+    std::string projectJson;
+    std::string sceneSummaryJson;
+    std::string variantsJson;
+    std::string presetsJson;
+    if (updateState)
+    {
+        stateJson = BuildMcpStateJson();
+    }
+    if (updateStats)
+    {
+        statsJson = BuildMcpStatsJson();
+        diagnosticsJson = BuildMcpDiagnosticsJson();
+    }
+    if (revisionChanged)
+    {
+        materialsJson = BuildMcpMaterialsJson();
+        projectJson = BuildMcpProjectJson();
+        sceneSummaryJson = BuildMcpSceneSummaryJson();
+        variantsJson = BuildMaterialVariantsJson();
+        presetsJson = BuildMaterialPresetsJson();
+    }
+
     std::lock_guard<std::mutex> lock(m_mcpSnapshotMutex);
-    m_mcpStateJson = stateJson;
-    m_mcpStatsJson = statsJson;
-    m_mcpMaterialsJson = materialsJson;
-    m_mcpDiagnosticsJson = diagnosticsJson;
-    m_mcpProjectJson = projectJson;
-    m_mcpSceneSummaryJson = sceneSummaryJson;
-    m_mcpMaterialVariantsJson = variantsJson;
-    m_mcpMaterialPresetsJson = presetsJson;
+    if (updateState) m_mcpStateJson = std::move(stateJson);
+    if (updateStats)
+    {
+        m_mcpStatsJson = std::move(statsJson);
+        m_mcpDiagnosticsJson = std::move(diagnosticsJson);
+    }
+    if (revisionChanged)
+    {
+        m_mcpMaterialsJson = std::move(materialsJson);
+        m_mcpProjectJson = std::move(projectJson);
+        m_mcpSceneSummaryJson = std::move(sceneSummaryJson);
+        m_mcpMaterialVariantsJson = std::move(variantsJson);
+        m_mcpMaterialPresetsJson = std::move(presetsJson);
+        m_mcpSnapshotRevisions = revisions;
+        m_mcpSnapshotProjectDirty = m_projectDirty;
+        m_mcpSnapshotMaterialCatalogRevision = m_mcpMaterialCatalogRevision;
+        m_mcpStaticSnapshotsValid = true;
+    }
+    if (updateState) m_mcpNextStateSnapshot = now + std::chrono::milliseconds(33);
+    if (updateStats) m_mcpNextStatsSnapshot = now + std::chrono::milliseconds(100);
 }
 
 std::string D3D12PathTracingBackend::BuildMcpStateJson() const
@@ -3607,6 +4418,10 @@ std::string D3D12PathTracingBackend::BuildMcpStateJson() const
     out << "\"environmentPath\":\"" << cld::EscapeJson(WideToUtf8(m_environmentTexturePath)) << "\",";
     out << "\"projectPath\":\"" << cld::EscapeJson(WideToUtf8(m_projectPath)) << "\",";
     out << "\"projectDirty\":" << (m_projectDirty ? "true" : "false") << ",";
+    out << "\"quality\":" << rb::QualitySettingsToJson(m_qualitySettings) << ",";
+    const bool finalTaaActive = m_qualitySettings.finalTaa &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill && m_finalTaaPipeline;
+    out << "\"finalTaaActive\":" << (finalTaaActive ? "true" : "false") << ",";
     out << "\"camera\":{\"position\":";
     AppendJsonFloat3(out, camera);
     out << ",\"yaw\":" << m_camera.GetYawRadians() << ",\"pitch\":" << m_camera.GetPitchRadians()
@@ -3626,8 +4441,36 @@ std::string D3D12PathTracingBackend::BuildMcpStateJson() const
         << ",\"maxBounces\":" << m_maxPathBounces << ",\"minBounces\":" << m_minPathBounces
         << ",\"radianceClamp\":" << m_giRadianceClamp << ",\"maxAccumSamples\":" << m_maxAccumulatedFrames
         << ",\"freezeAccumulation\":" << (m_freezeAccumulation ? "true" : "false")
-        << ",\"adaptiveSampling\":" << (m_adaptiveSamplingEnabled ? "true" : "false") << "},";
-    out << "\"restir\":{\"temporalReuse\":" << (m_restirTemporalReuse ? "true" : "false")
+        << ",\"adaptiveSampling\":" << (m_adaptiveSamplingEnabled ? "true" : "false")
+        << ",\"requestedSecondaryShadingRate\":\""
+        << rb::SecondaryShadingRateName(m_qualitySettings.secondaryShadingRate)
+        << "\",\"activeSecondaryRate\":" << m_activeSecondaryShadingRate
+        << ",\"autoSecondaryHalfActive\":" << (m_autoSecondaryHalfActive ? "true" : "false") << "},";
+    const RtxdiStatus& rtxdiStatus = m_rtxdiBackendRuntime.Status();
+    const bool rtxdiDiActive = m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill && m_rtxdiAvailable &&
+        m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi && UsesRestirDI(m_mode);
+    const bool rtxdiGiActive = rtxdiStatus.giEvaluationReady &&
+        m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi && UsesRestirGI(m_mode);
+    const char* effectiveRestir = rtxdiDiActive
+        ? (UsesRestirGI(m_mode) ? "rtxdi_di+baseline_gi" : "rtxdi_di")
+        : "baseline";
+    out << "\"restir\":{\"requestedBackend\":\"" << rb::RestirBackendName(m_qualitySettings.restirBackend)
+        << "\",\"rtxdiAvailable\":" << (m_rtxdiAvailable ? "true" : "false")
+        << ",\"effective\":\"" << effectiveRestir
+        << "\",\"rtxdiStatus\":{\"requestedAtBuild\":" << (rtxdiStatus.requestedAtBuild ? "true" : "false")
+        << ",\"compiled\":" << (rtxdiStatus.compiled ? "true" : "false")
+        << ",\"sdkAvailable\":" << (rtxdiStatus.sdkAvailable ? "true" : "false")
+        << ",\"runtimeLibraryLinked\":" << (rtxdiStatus.runtimeLibraryLinked ? "true" : "false")
+        << ",\"evaluationReady\":" << (rtxdiStatus.evaluationReady ? "true" : "false")
+        << ",\"diEvaluationReady\":" << (rtxdiStatus.diEvaluationReady ? "true" : "false")
+        << ",\"giEvaluationReady\":" << (rtxdiStatus.giEvaluationReady ? "true" : "false")
+        << ",\"diActive\":" << (rtxdiDiActive ? "true" : "false")
+        << ",\"giActive\":" << (rtxdiGiActive ? "true" : "false")
+        << ",\"version\":\"" << cld::EscapeJson(rtxdiStatus.sdkVersion)
+        << "\",\"sdkCommit\":\"" << cld::EscapeJson(rtxdiStatus.sdkCommit)
+        << "\",\"runtimeCommit\":\"" << cld::EscapeJson(rtxdiStatus.runtimeCommit)
+        << "\",\"fallbackReason\":\"" << cld::EscapeJson(rtxdiStatus.fallbackReason) << "\"}"
+        << ",\"temporalReuse\":" << (m_restirTemporalReuse ? "true" : "false")
         << ",\"spatialReusePasses\":" << m_restirSpatialReusePasses << ",\"spatialRadius\":" << m_restirSpatialRadius
         << ",\"candidateSamples\":" << m_restirCandidateSamples << ",\"mClamp\":" << m_restirMClamp
         << ",\"diTemporalReuse\":" << (m_restirDiTemporalReuse ? "true" : "false")
@@ -3640,7 +4483,7 @@ std::string D3D12PathTracingBackend::BuildMcpStateJson() const
     out << "\"denoise\":{\"preset\":\"" << NoisePresetName(m_noisePreset) << "\",\"presetLabel\":\"" << NoisePresetDisplayName(m_noisePreset)
         << "\",\"backend\":\"" << DenoiseBackendName(m_denoiseBackend)
         << "\",\"backendLabel\":\"" << DenoiseBackendDisplayName(m_denoiseBackend)
-        << "\",\"activeBackend\":\"" << (m_denoiseBackend == DenoiseBackend::Off ? "off" : (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction() ? "dlss_rr" : "internal"))
+        << "\",\"activeBackend\":\"" << ActiveDenoiseBackendName()
         << "\",\"dlssMode\":\"" << DlssModeName(m_dlssMode)
         << "\",\"dlssEnabledWhenAvailable\":" << (m_dlssEnabledWhenAvailable ? "true" : "false")
         << ",\"enabled\":" << (m_denoiserEnabled ? "true" : "false")
@@ -3656,7 +4499,20 @@ std::string D3D12PathTracingBackend::BuildMcpStateJson() const
         << ",\"maxHistoryFrames\":" << m_reconstructionMaxHistoryFrames
         << ",\"historyClampSigma\":" << m_historyClampSigma << ",\"reactiveThreshold\":" << m_reactiveThreshold
         << ",\"spatialIterations\":" << m_denoiserSpatialIterations << ",\"atrousPasses\":" << m_atrousPassCount
-        << ",\"strength\":" << m_denoiserStrength << ",\"dlss\":" << BuildDlssStatusJson() << "},";
+        << ",\"strength\":" << m_denoiserStrength << ",\"dlss\":" << BuildDlssStatusJson()
+        << ",\"nrd\":" << BuildNrdStatusJson() << "},";
+    out << "\"frameState\":{\"frameNumber\":" << m_frameState.frameNumber
+        << ",\"progressiveSampleCount\":" << m_frameState.progressiveSampleCount
+        << ",\"changeMask\":" << static_cast<uint32_t>(m_frameState.changes)
+        << ",\"validHistoryDomains\":" << static_cast<uint32_t>(m_frameState.validHistoryDomains)
+        << ",\"cameraCut\":" << (m_frameState.cameraCut ? "true" : "false")
+        << ",\"revisions\":{\"scene\":" << m_frameState.revisions.scene
+        << ",\"geometry\":" << m_frameState.revisions.geometry
+        << ",\"material\":" << m_frameState.revisions.material
+        << ",\"light\":" << m_frameState.revisions.light
+        << ",\"hdri\":" << m_frameState.revisions.hdri
+        << ",\"backend\":" << m_frameState.revisions.backend
+        << ",\"qualityProfile\":" << m_frameState.revisions.qualityProfile << "}},";
     const int debugViewIndex = std::clamp(m_debugViewMode, 0, static_cast<int>(_countof(DebugViewLabels)) - 1);
     out << "\"view\":{\"debugView\":" << m_debugViewMode << ",\"debugViewLabel\":\"" << DebugViewLabels[debugViewIndex]
         << "\",\"normalMapYFlip\":" << (m_debugNormalMapYFlip ? "true" : "false")
@@ -3670,14 +4526,6 @@ std::string D3D12PathTracingBackend::BuildMcpStateJson() const
 
 std::string D3D12PathTracingBackend::BuildMcpStatsJson() const
 {
-    uint64_t primitiveCount = 0;
-    uint64_t submittedIndexCount = 0;
-    for (const Bistro::DrawItem& draw : m_scene.draws)
-    {
-        submittedIndexCount += draw.indexCount;
-        primitiveCount += draw.indexCount / 3;
-    }
-
     std::ostringstream out;
     out << "{";
     out << "\"api\":\"Direct3D 12 DXR\",";
@@ -3685,29 +4533,60 @@ std::string D3D12PathTracingBackend::BuildMcpStatsJson() const
     out << "\"dxrTier\":\"" << cld::EscapeJson(WideToUtf8(PathtracingTierName(m_raytracingTier))) << "\",";
     out << "\"resolution\":{\"width\":" << m_width << ",\"height\":" << m_height
         << ",\"renderWidth\":" << m_renderWidth << ",\"renderHeight\":" << m_renderHeight << "},";
+    out << "\"gpuTiming\":{\"supported\":" << (m_gpuTimingSupported ? "true" : "false")
+        << ",\"valid\":" << (m_gpuTimingValid ? "true" : "false")
+        << ",\"pipelineMs\":" << m_gpuFrameMs
+        << ",\"pathTraceMs\":" << m_gpuPathTraceMs
+        << ",\"restirReuseMs\":" << m_gpuRestirMs
+        << ",\"denoiseMs\":" << m_gpuDenoiseMs
+        << ",\"copyMs\":" << m_gpuCopyMs
+        << ",\"uiMs\":" << m_gpuUiMs
+        << ",\"completedFrameSerial\":" << m_gpuTimingFrameSerial << "},";
     out << "\"materials\":" << m_scene.materials.size() << ",";
     out << "\"textures\":" << m_textures.size() << ",";
     out << "\"vertices\":" << m_scene.vertices.size() << ",";
     out << "\"indices\":" << m_scene.indices.size() << ",";
-    out << "\"submittedIndices\":" << submittedIndexCount << ",";
-    out << "\"primitives\":" << primitiveCount << ",";
+    out << "\"submittedIndices\":" << m_sceneSubmittedIndexCount << ",";
+    out << "\"primitives\":" << m_scenePrimitiveCount << ",";
     out << "\"blasGeometries\":" << m_geometryRecords.size() << ",";
     out << "\"tlasInstances\":1,";
     out << "\"lights\":" << m_activeLightCount << ",";
     out << "\"emissiveTriangleLights\":" << m_emissiveTriangleLightCount << ",";
     out << "\"proceduralAreaLights\":" << m_proceduralAreaLightCount << ",";
     out << "\"samplesAccumulated\":" << m_accumulatedFrames << ",";
+    out << "\"historyDomains\":{\"validMask\":" << static_cast<uint32_t>(m_validHistoryDomains)
+        << ",\"lastChangeMask\":" << static_cast<uint32_t>(m_frameState.changes) << "},";
     out << "\"activeMode\":\"" << PathtracingModeName(m_mode) << "\",";
+    const bool finalTaaActive = m_qualitySettings.finalTaa &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill && m_finalTaaPipeline;
+    out << "\"finalTaaActive\":" << (finalTaaActive ? "true" : "false") << ",";
     out << "\"reservoirCount\":" << m_restirReservoirElementCount << ",";
+    const char* resourceProfile = m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill
+        ? "reference"
+        : ActiveDenoiseBackendName();
+    out << "\"resourceMemory\":{\"frameAndHistoryBytes\":" << m_frameHistoryResourceBytes
+        << ",\"frameAndHistoryMiB\":" << (static_cast<double>(m_frameHistoryResourceBytes) / (1024.0 * 1024.0))
+        << ",\"budgetMiB\":512.0"
+        << ",\"withinBudget\":" << (m_frameHistoryResourceBytes <= 512ull * 1024ull * 1024ull ? "true" : "false")
+        << ",\"allocationProfile\":\"" << resourceProfile << "\"},";
+    out << "\"secondaryShading\":{\"requested\":\""
+        << rb::SecondaryShadingRateName(m_qualitySettings.secondaryShadingRate)
+        << "\",\"effective\":\"" << (m_activeSecondaryShadingRate < 0.75f ? "adaptive_half" : "full")
+        << "\",\"activeRate\":" << m_activeSecondaryShadingRate
+        << ",\"autoHalfActive\":" << (m_autoSecondaryHalfActive ? "true" : "false")
+        << ",\"extraSampleQuotaEnabled\":" << (m_rayBudgetExtraSampleEnabled ? "true" : "false")
+        << ",\"bouncePenalty\":" << m_rayBudgetBouncePenalty
+        << ",\"overBudgetFrames\":" << m_overBudgetFrameCount
+        << ",\"underBudgetFrames\":" << m_underBudgetFrameCount << "},";
     out << "\"denoiser\":{\"preset\":\"" << NoisePresetName(m_noisePreset)
         << "\",\"backend\":\"" << DenoiseBackendName(m_denoiseBackend)
-        << "\",\"activeBackend\":\"" << (m_denoiseBackend == DenoiseBackend::Off ? "off" : (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction() ? "dlss_rr" : "internal"))
+        << "\",\"activeBackend\":\"" << ActiveDenoiseBackendName()
         << "\",\"enabled\":" << (m_denoiserEnabled ? "true" : "false")
         << ",\"temporalStability\":" << (m_temporalStabilityEnabled ? "true" : "false")
         << ",\"historyValid\":" << (m_denoiseHistoryValid && !m_resetDenoiseHistoryRequested ? "true" : "false")
         << ",\"jitterMode\":\"" << JitterModeName(m_jitterMode) << "\",\"jitterStrength\":" << m_currentJitterStrength
         << ",\"spatialIterations\":" << m_denoiserSpatialIterations << ",\"atrousPasses\":" << m_atrousPassCount
-        << ",\"dlss\":" << BuildDlssStatusJson() << "},";
+        << ",\"dlss\":" << BuildDlssStatusJson() << ",\"nrd\":" << BuildNrdStatusJson() << "},";
     out << "\"mcp\":{\"running\":" << (m_mcpServer.IsRunning() ? "true" : "false") << ",\"pendingCommands\":" << m_mcpDispatcher.PendingCount() << "}";
     out << "}";
     return out.str();
@@ -3766,7 +4645,9 @@ std::string D3D12PathTracingBackend::BuildMaterialTexturesJson(size_t materialIn
             out << ",\"sourcePath\":\"" << cld::EscapeJson(WideToUtf8(sourcePath)) << "\"";
             out << ",\"path\":\"" << cld::EscapeJson(WideToUtf8(material.textures[slot])) << "\"";
             out << ",\"overrideEnabled\":" << (overrideEnabled ? "true" : "false");
-            out << ",\"exists\":" << (!material.textures[slot].empty() && std::filesystem::exists(material.textures[slot]) ? "true" : "false");
+            const bool exists = materialIndex < m_materialTextureExists.size() &&
+                m_materialTextureExists[materialIndex][slot];
+            out << ",\"exists\":" << (exists ? "true" : "false");
             if (materialIndex < m_materialTextureIndices.size() && slot < m_materialTextureIndices[materialIndex].size())
             {
                 const UINT textureIndex = m_materialTextureIndices[materialIndex][slot];
@@ -3864,22 +4745,14 @@ std::string D3D12PathTracingBackend::BuildMcpProjectJson() const
 
 std::string D3D12PathTracingBackend::BuildMcpSceneSummaryJson() const
 {
-    uint64_t primitiveCount = 0;
-    uint64_t submittedIndexCount = 0;
-    for (const Bistro::DrawItem& draw : m_scene.draws)
-    {
-        submittedIndexCount += draw.indexCount;
-        primitiveCount += draw.indexCount / 3;
-    }
-
     std::ostringstream out;
     out << "{";
     out << "\"scenePath\":\"" << cld::EscapeJson(WideToUtf8(m_scenePath)) << "\",";
     out << "\"environmentPath\":\"" << cld::EscapeJson(WideToUtf8(m_environmentTexturePath)) << "\",";
     out << "\"meshes\":" << m_scene.draws.size() << ",\"materials\":" << m_scene.materials.size()
         << ",\"textures\":" << m_textures.size() << ",\"vertices\":" << m_scene.vertices.size()
-        << ",\"indices\":" << m_scene.indices.size() << ",\"submittedIndices\":" << submittedIndexCount
-        << ",\"triangles\":" << primitiveCount << ",\"bounds\":{\"min\":";
+        << ",\"indices\":" << m_scene.indices.size() << ",\"submittedIndices\":" << m_sceneSubmittedIndexCount
+        << ",\"triangles\":" << m_scenePrimitiveCount << ",\"bounds\":{\"min\":";
     AppendJsonFloat3(out, m_scene.boundsMin);
     out << ",\"max\":";
     AppendJsonFloat3(out, m_scene.boundsMax);
@@ -4032,6 +4905,15 @@ mcp::ToolResult D3D12PathTracingBackend::MakeMcpJsonToolResult(bool ok, const st
 
 bool D3D12PathTracingBackend::CaptureViewportPng(std::string& base64Png, std::string& diagnostics)
 {
+    return CaptureViewportPng(base64Png, diagnostics, {});
+}
+
+bool D3D12PathTracingBackend::CaptureViewportPng(
+    std::string& base64Png,
+    std::string& diagnostics,
+    const std::filesystem::path& outputPath,
+    lookdevpt::benchmark::ArtifactStatistics* statistics)
+{
     if (!m_PathtracingOutput || !m_commandQueue || !m_device)
     {
         diagnostics = "Path tracing output is not ready.";
@@ -4061,8 +4943,9 @@ bool D3D12PathTracingBackend::CaptureViewportPng(std::string& base64Png, std::st
             nullptr,
             IID_PPV_ARGS(&readback)));
 
-        ThrowIfFailed(m_commandAllocator->Reset());
-        ThrowIfFailed(m_commandList->Reset(m_commandAllocator.Get(), nullptr));
+        FrameContext& frameContext = m_frameContexts[m_frameIndex];
+        ThrowIfFailed(frameContext.commandAllocator->Reset());
+        ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
         auto toCopySource = CD3DX12_RESOURCE_BARRIER::Transition(m_PathtracingOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         m_commandList->ResourceBarrier(1, &toCopySource);
 
@@ -4091,21 +4974,17 @@ bool D3D12PathTracingBackend::CaptureViewportPng(std::string& base64Png, std::st
         const size_t width = static_cast<size_t>(sourceDesc.Width);
         const size_t height = static_cast<size_t>(sourceDesc.Height);
         std::vector<uint8_t> pixels(width * height * 4);
+        if (sourceDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && sourceDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        {
+            readback->Unmap(0, nullptr);
+            diagnostics = "Viewport capture expected an R8G8B8A8 output resource.";
+            return false;
+        }
         for (size_t y = 0; y < height; ++y)
         {
-            const float* sourceRow = reinterpret_cast<const float*>(sourceBytes + y * layout.Footprint.RowPitch);
+            const uint8_t* sourceRow = sourceBytes + y * layout.Footprint.RowPitch;
             uint8_t* destinationRow = pixels.data() + y * width * 4;
-            for (size_t x = 0; x < width; ++x)
-            {
-                const float r = std::clamp(sourceRow[x * 4 + 0], 0.0f, 1.0f);
-                const float g = std::clamp(sourceRow[x * 4 + 1], 0.0f, 1.0f);
-                const float b = std::clamp(sourceRow[x * 4 + 2], 0.0f, 1.0f);
-                const float a = std::clamp(sourceRow[x * 4 + 3], 0.0f, 1.0f);
-                destinationRow[x * 4 + 0] = static_cast<uint8_t>(std::lround(r * 255.0f));
-                destinationRow[x * 4 + 1] = static_cast<uint8_t>(std::lround(g * 255.0f));
-                destinationRow[x * 4 + 2] = static_cast<uint8_t>(std::lround(b * 255.0f));
-                destinationRow[x * 4 + 3] = static_cast<uint8_t>(std::lround(a * 255.0f));
-            }
+            memcpy(destinationRow, sourceRow, width * 4);
         }
         const D3D12_RANGE writtenRange = { 0, 0 };
         readback->Unmap(0, &writtenRange);
@@ -4118,8 +4997,40 @@ bool D3D12PathTracingBackend::CaptureViewportPng(std::string& base64Png, std::st
         pngImage.slicePitch = pixels.size();
         pngImage.pixels = pixels.data();
 
+        if (statistics && !ComputeArtifactStatistics(pngImage, *statistics, diagnostics))
+        {
+            return false;
+        }
+
         DirectX::Blob pngBlob;
         ThrowIfFailed(DirectX::SaveToWICMemory(pngImage, DirectX::WIC_FLAGS_NONE, GUID_ContainerFormatPng, pngBlob));
+        if (!outputPath.empty())
+        {
+            std::error_code directoryError;
+            if (!outputPath.parent_path().empty())
+            {
+                std::filesystem::create_directories(outputPath.parent_path(), directoryError);
+            }
+            if (directoryError)
+            {
+                diagnostics = "Could not create viewport capture directory: " + directoryError.message();
+                return false;
+            }
+            std::ofstream file(outputPath, std::ios::binary | std::ios::trunc);
+            if (!file)
+            {
+                diagnostics = "Could not open viewport capture output file.";
+                return false;
+            }
+            file.write(
+                reinterpret_cast<const char*>(pngBlob.GetConstBufferPointer()),
+                static_cast<std::streamsize>(pngBlob.GetBufferSize()));
+            if (!file)
+            {
+                diagnostics = "Could not write viewport capture output file.";
+                return false;
+            }
+        }
         base64Png = Base64Encode(pngBlob.GetConstBufferPointer(), pngBlob.GetBufferSize());
         diagnostics = "Viewport captured.";
         return true;
@@ -4131,9 +5042,349 @@ bool D3D12PathTracingBackend::CaptureViewportPng(std::string& base64Png, std::st
     }
 }
 
+bool D3D12PathTracingBackend::CaptureTextureArtifact(
+    ID3D12Resource* texture,
+    const std::filesystem::path& outputPath,
+    bool radianceHdr,
+    std::string& diagnostics,
+    lookdevpt::benchmark::ArtifactStatistics* statistics)
+{
+    if (!texture || !m_commandQueue || !m_device || outputPath.empty())
+    {
+        diagnostics = "Benchmark texture capture input is invalid.";
+        return false;
+    }
+
+    try
+    {
+        WaitForPreviousFrame();
+        const D3D12_RESOURCE_DESC sourceDesc = texture->GetDesc();
+        if (sourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sourceDesc.DepthOrArraySize != 1 || sourceDesc.MipLevels != 1)
+        {
+            diagnostics = "Benchmark texture capture supports one 2D subresource.";
+            return false;
+        }
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
+        UINT rowCount = 0;
+        UINT64 rowSizeInBytes = 0;
+        UINT64 totalBytes = 0;
+        m_device->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &layout, &rowCount, &rowSizeInBytes, &totalBytes);
+        if (rowCount == 0 || rowSizeInBytes == 0 || totalBytes == 0)
+        {
+            diagnostics = "Benchmark texture has no copyable footprint.";
+            return false;
+        }
+
+        ComPtr<ID3D12Resource> readback;
+        const CD3DX12_HEAP_PROPERTIES heapProperties(D3D12_HEAP_TYPE_READBACK);
+        const CD3DX12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(totalBytes);
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &heapProperties,
+            D3D12_HEAP_FLAG_NONE,
+            &bufferDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            IID_PPV_ARGS(&readback)));
+
+        FrameContext& frameContext = m_frameContexts[m_frameIndex];
+        ThrowIfFailed(frameContext.commandAllocator->Reset());
+        ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
+        auto toCopySource = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_commandList->ResourceBarrier(1, &toCopySource);
+        D3D12_TEXTURE_COPY_LOCATION destination = {};
+        destination.pResource = readback.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = layout;
+        D3D12_TEXTURE_COPY_LOCATION source = {};
+        source.pResource = texture;
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        source.SubresourceIndex = 0;
+        m_commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        auto backToUav = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_commandList->ResourceBarrier(1, &backToUav);
+        ThrowIfFailed(m_commandList->Close());
+        ID3D12CommandList* commandLists[] = { m_commandList.Get() };
+        m_commandQueue->ExecuteCommandLists(_countof(commandLists), commandLists);
+        WaitForPreviousFrame();
+
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(totalBytes) };
+        ThrowIfFailed(readback->Map(0, &readRange, &mapped));
+        const uint8_t* sourceBytes = static_cast<const uint8_t*>(mapped) + layout.Offset;
+        const size_t width = static_cast<size_t>(sourceDesc.Width);
+        const size_t height = static_cast<size_t>(sourceDesc.Height);
+        const size_t tightRowPitch = static_cast<size_t>(rowSizeInBytes);
+        std::vector<uint8_t> pixels(tightRowPitch * height);
+        for (size_t row = 0; row < height; ++row)
+        {
+            memcpy(pixels.data() + row * tightRowPitch, sourceBytes + row * layout.Footprint.RowPitch, tightRowPitch);
+        }
+        const D3D12_RANGE writtenRange = { 0, 0 };
+        readback->Unmap(0, &writtenRange);
+
+        std::error_code directoryError;
+        if (!outputPath.parent_path().empty())
+        {
+            std::filesystem::create_directories(outputPath.parent_path(), directoryError);
+        }
+        if (directoryError)
+        {
+            diagnostics = "Could not create benchmark artifact directory: " + directoryError.message();
+            return false;
+        }
+
+        DirectX::Image image = {};
+        image.width = width;
+        image.height = height;
+        image.format = sourceDesc.Format;
+        image.rowPitch = tightRowPitch;
+        image.slicePitch = pixels.size();
+        image.pixels = pixels.data();
+        if (statistics && !ComputeArtifactStatistics(image, *statistics, diagnostics))
+        {
+            return false;
+        }
+        if (radianceHdr)
+        {
+            DirectX::ScratchImage converted;
+            const DirectX::Image* convertedImage = &image;
+            if (image.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+            {
+                ThrowIfFailed(DirectX::Convert(
+                    image,
+                    DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    DirectX::TEX_FILTER_DEFAULT,
+                    0.0f,
+                    converted));
+                convertedImage = converted.GetImage(0, 0, 0);
+            }
+            if (!convertedImage)
+            {
+                diagnostics = "Could not convert benchmark HDR artifact.";
+                return false;
+            }
+
+            // Radiance RGBE cannot represent NaN/Inf or negative radiance.
+            // Preserve their counts in ArtifactStatistics, but sanitize only
+            // the encoded diagnostic file so a failed quality gate still
+            // produces inspectable benchmark output.
+            DirectX::ScratchImage sanitized;
+            ThrowIfFailed(sanitized.Initialize2D(
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                convertedImage->width,
+                convertedImage->height,
+                1,
+                1));
+            const DirectX::Image* sanitizedImage = sanitized.GetImage(0, 0, 0);
+            if (!sanitizedImage)
+            {
+                diagnostics = "Could not allocate sanitized benchmark HDR artifact.";
+                return false;
+            }
+            for (size_t y = 0; y < convertedImage->height; ++y)
+            {
+                const float* sourceRow = reinterpret_cast<const float*>(convertedImage->pixels + y * convertedImage->rowPitch);
+                float* destinationRow = reinterpret_cast<float*>(sanitizedImage->pixels + y * sanitizedImage->rowPitch);
+                for (size_t x = 0; x < convertedImage->width; ++x)
+                {
+                    for (size_t channel = 0; channel < 3; ++channel)
+                    {
+                        const float value = sourceRow[x * 4 + channel];
+                        destinationRow[x * 4 + channel] = std::isfinite(value) && value > 0.0f ? value : 0.0f;
+                    }
+                    destinationRow[x * 4 + 3] = 1.0f;
+                }
+            }
+            ThrowIfFailed(DirectX::SaveToHDRFile(*sanitizedImage, outputPath.c_str()));
+        }
+        else
+        {
+            ThrowIfFailed(DirectX::SaveToDDSFile(image, DirectX::DDS_FLAGS_NONE, outputPath.c_str()));
+        }
+
+        diagnostics = "Benchmark texture artifact saved.";
+        return true;
+    }
+    catch (const std::exception& ex)
+    {
+        diagnostics = "Could not capture '" + WideToUtf8(outputPath.wstring()) + "': " + ex.what();
+        LogDiagnostic(diagnostics);
+        return false;
+    }
+}
+
+bool D3D12PathTracingBackend::SaveBenchmarkArtifactSet(
+    const std::filesystem::path& relativeDirectory,
+    const std::filesystem::path& ldrFileName,
+    const std::filesystem::path& hdrFileName,
+    lookdevpt::benchmark::ArtifactPhase phase,
+    std::uint32_t frameIndex,
+    bool includeAovs,
+    std::string& diagnostics)
+{
+    if (!m_benchmarkHarness)
+    {
+        diagnostics = "Benchmark harness is not active.";
+        return false;
+    }
+
+    const std::filesystem::path outputDirectory = m_benchmarkHarness->GetOptions().outputDirectory;
+    const auto registerArtifact = [&](
+        const std::filesystem::path& relativePath,
+        const char* role,
+        const char* encoding,
+        ID3D12Resource* resource,
+        const lookdevpt::benchmark::ArtifactStatistics& statistics) -> bool
+    {
+        if (!resource)
+        {
+            diagnostics = "Benchmark artifact resource is not available.";
+            return false;
+        }
+        const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+        if (desc.Width > std::numeric_limits<std::uint32_t>::max())
+        {
+            diagnostics = "Benchmark artifact width exceeds the manifest format.";
+            return false;
+        }
+        lookdevpt::benchmark::ArtifactRecord artifact;
+        artifact.relativePath = relativePath;
+        artifact.role = role;
+        artifact.encoding = encoding;
+        artifact.sourceFormat = BenchmarkFormatName(desc.Format);
+        artifact.width = static_cast<std::uint32_t>(desc.Width);
+        artifact.height = desc.Height;
+        artifact.phase = phase;
+        artifact.frameIndex = phase == lookdevpt::benchmark::ArtifactPhase::Final
+            ? lookdevpt::benchmark::InvalidMeasuredFrameIndex
+            : frameIndex;
+        artifact.measuredFrameIndex = phase == lookdevpt::benchmark::ArtifactPhase::Final
+            ? lookdevpt::benchmark::InvalidMeasuredFrameIndex
+            : frameIndex - m_benchmarkHarness->GetOptions().warmup;
+        artifact.statistics = statistics;
+        return m_benchmarkHarness->RegisterArtifact(artifact, diagnostics);
+    };
+
+    const bool capturesFinalTaa =
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        m_qualitySettings.finalTaa && (m_debugViewMode < 41 || m_debugViewMode >= 47);
+    ID3D12Resource* finalHdrSource = m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill
+        ? m_accumulationOutput.Get()
+        : (capturesFinalTaa ? m_finalResolvedHdr.Get() : m_postDenoiseHdr.Get());
+    if (!finalHdrSource)
+    {
+        diagnostics = "Benchmark HDR source is not available.";
+        return false;
+    }
+
+    std::string ignoredBase64;
+    const std::filesystem::path ldrRelativePath = relativeDirectory / ldrFileName;
+    lookdevpt::benchmark::ArtifactStatistics ldrStatistics;
+    if (!CaptureViewportPng(
+            ignoredBase64,
+            diagnostics,
+            outputDirectory / ldrRelativePath,
+            &ldrStatistics) ||
+        !registerArtifact(ldrRelativePath, "beauty_ldr", "png", m_PathtracingOutput.Get(), ldrStatistics))
+    {
+        return false;
+    }
+
+    const std::filesystem::path hdrRelativePath = relativeDirectory / hdrFileName;
+    lookdevpt::benchmark::ArtifactStatistics hdrStatistics;
+    if (!CaptureTextureArtifact(
+            finalHdrSource,
+            outputDirectory / hdrRelativePath,
+            true,
+            diagnostics,
+            &hdrStatistics) ||
+        !registerArtifact(hdrRelativePath, "beauty_hdr", "radiance_hdr", finalHdrSource, hdrStatistics))
+    {
+        return false;
+    }
+
+    if (includeAovs)
+    {
+        const UINT capturedCurrentGuideParity = LastSubmittedSurfaceGuideParity();
+        const UINT capturedPreviousGuideParity = capturedCurrentGuideParity ^ 1u;
+        struct TextureArtifact
+        {
+            ID3D12Resource* resource;
+            const char* fileName;
+            const char* role;
+        };
+        const TextureArtifact aovs[] =
+        {
+            { SurfaceGuideAovResource(0u, capturedCurrentGuideParity), "surface_normal_viewz.dds", "surface_normal_viewz" },
+            { SurfaceGuideAovResource(1u, capturedCurrentGuideParity), "surface_albedo_roughness.dds", "surface_albedo_roughness" },
+            { SurfaceGuideAovResource(2u, capturedCurrentGuideParity), "surface_motion_hit.dds", "surface_motion_hit" },
+            { SurfaceGuideIdentityResource(capturedCurrentGuideParity), "surface_identity_coverage.dds", "surface_identity_coverage" },
+            { SurfaceGuideIdentityResource(capturedPreviousGuideParity), "surface_identity_coverage_previous.dds", "surface_identity_coverage_previous" },
+            { m_signalDirect.Get(), "lighting_diffuse.dds", "lighting_diffuse" },
+            { m_signalIndirect.Get(), "lighting_specular.dds", "lighting_specular" },
+            { m_signalResidual.Get(), "lighting_emission_sky.dds", "lighting_emission_sky" },
+            { m_nrdDiffuseConfidence.Get(), "lighting_diffuse_confidence.dds", "lighting_diffuse_confidence" },
+            { m_nrdSpecularConfidence.Get(), "lighting_specular_confidence.dds", "lighting_specular_confidence" },
+        };
+        for (const TextureArtifact& aov : aovs)
+        {
+            const std::filesystem::path relativePath = relativeDirectory / aov.fileName;
+            lookdevpt::benchmark::ArtifactStatistics statistics;
+            if (!CaptureTextureArtifact(
+                    aov.resource,
+                    outputDirectory / relativePath,
+                    false,
+                    diagnostics,
+                    &statistics) ||
+                !registerArtifact(relativePath, aov.role, "dds", aov.resource, statistics))
+            {
+                return false;
+            }
+        }
+    }
+
+    diagnostics = includeAovs
+        ? "Benchmark LDR, HDR, SurfaceGuides, and lighting AOV artifact set saved."
+        : "Benchmark LDR and HDR artifact set saved.";
+    return true;
+}
+
+bool D3D12PathTracingBackend::SaveBenchmarkArtifacts(std::string& diagnostics)
+{
+    return SaveBenchmarkArtifactSet(
+        {},
+        "final_ldr.png",
+        "final_hdr.hdr",
+        lookdevpt::benchmark::ArtifactPhase::Final,
+        lookdevpt::benchmark::InvalidMeasuredFrameIndex,
+        true,
+        diagnostics);
+}
+
+bool D3D12PathTracingBackend::SaveBenchmarkFrameArtifacts(std::uint32_t frameIndex, std::string& diagnostics)
+{
+    if (!m_benchmarkHarness || !m_benchmarkHarness->ShouldCaptureFrame(frameIndex))
+    {
+        diagnostics = "Benchmark frame is not scheduled for artifact capture.";
+        return false;
+    }
+    const std::uint32_t measuredFrameIndex = frameIndex - m_benchmarkHarness->GetOptions().warmup;
+    std::ostringstream frameDirectory;
+    frameDirectory << std::setfill('0') << std::setw(6) << measuredFrameIndex;
+    return SaveBenchmarkArtifactSet(
+        std::filesystem::path("frames") / frameDirectory.str(),
+        "beauty_ldr.png",
+        "beauty_hdr.hdr",
+        lookdevpt::benchmark::ArtifactPhase::MeasuredFrame,
+        frameIndex,
+        m_benchmarkHarness->GetOptions().captureAovs,
+        diagnostics);
+}
+
 bool D3D12PathTracingBackend::RenderPathTracingOutputForCapture(std::string& diagnostics)
 {
-    if (!m_PathtracingOutput || !m_commandQueue || !m_device || !m_commandAllocator || !m_commandList)
+    if (!m_PathtracingOutput || !m_commandQueue || !m_device || !m_frameContexts[m_frameIndex].commandAllocator || !m_commandList)
     {
         diagnostics = "Path tracing output is not ready.";
         return false;
@@ -4143,17 +5394,21 @@ bool D3D12PathTracingBackend::RenderPathTracingOutputForCapture(std::string& dia
     {
         WaitForPreviousFrame();
         UpdateConstantBuffer(0.0f);
-        ThrowIfFailed(m_commandAllocator->Reset());
-        ThrowIfFailed(m_commandList->Reset(m_commandAllocator.Get(), nullptr));
+        FrameContext& frameContext = m_frameContexts[m_frameIndex];
+        ThrowIfFailed(frameContext.commandAllocator->Reset());
+        ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
         ID3D12DescriptorHeap* descriptorHeaps[] = { m_descriptorHeap.Get() };
         m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
         DispatchRays();
         RunRestirReusePass();
         RunDenoisePass();
+        RunFinalTaaPass();
+        SealSurfaceGuideFrame();
         ThrowIfFailed(m_commandList->Close());
         ID3D12CommandList* commandLists[] = { m_commandList.Get() };
         m_commandQueue->ExecuteCommandLists(_countof(commandLists), commandLists);
         WaitForPreviousFrame();
+        ++m_frameCounter;
         diagnostics = "Path tracing output rendered for capture.";
         return true;
     }
@@ -4166,12 +5421,86 @@ bool D3D12PathTracingBackend::RenderPathTracingOutputForCapture(std::string& dia
 
 void D3D12PathTracingBackend::CreateDescriptorHeap()
 {
-    m_descriptorCount = DescriptorTextureBase + static_cast<UINT>(m_scene.materials.size()) * TextureSlotCount + 1u;
+    // Material textures are followed by the environment radiance texture and
+    // its luminance*sin(theta) alias table. The alternate output table is kept
+    // after every scene descriptor so all legacy descriptor indices remain
+    // stable and no shader-visible descriptor is rewritten while in flight.
+    m_alternateOutputTableBase =
+        DescriptorTextureBase + static_cast<UINT>(m_scene.materials.size()) * TextureSlotCount + 2u;
+    m_descriptorCount = m_alternateOutputTableBase + OutputTableDescriptorCount;
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
     heapDesc.NumDescriptors = m_descriptorCount;
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ThrowIfFailed(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_descriptorHeap)));
+}
+
+void D3D12PathTracingBackend::CreateGpuTimingResources()
+{
+    m_gpuTimingSupported = false;
+    m_gpuTimingValid = false;
+    m_gpuTimestampFrequency = 0;
+    m_gpuTimestampQueryHeap.Reset();
+    for (FrameContext& frameContext : m_frameContexts)
+    {
+        frameContext.gpuTimestampReadback.Reset();
+        frameContext.qualityCounterReadback.Reset();
+        frameContext.gpuTimingPending = false;
+        frameContext.qualityCountersPending = false;
+    }
+
+    if (!m_device || !m_commandQueue)
+    {
+        return;
+    }
+
+    if (FAILED(m_commandQueue->GetTimestampFrequency(&m_gpuTimestampFrequency)) || m_gpuTimestampFrequency == 0)
+    {
+        LogDiagnostic("GPU timestamp queries are not supported by this command queue.");
+        return;
+    }
+
+    D3D12_QUERY_HEAP_DESC queryHeapDesc = {};
+    queryHeapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    queryHeapDesc.Count = GpuTimestampCount * FrameCount;
+    ThrowIfFailed(m_device->CreateQueryHeap(&queryHeapDesc, IID_PPV_ARGS(&m_gpuTimestampQueryHeap)));
+    m_gpuTimestampQueryHeap->SetName(L"GpuTimestampQueryHeap");
+
+    auto readbackHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+    auto readbackDesc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(UINT64) * GpuTimestampCount);
+    for (UINT frameIndex = 0; frameIndex < FrameCount; ++frameIndex)
+    {
+        FrameContext& frameContext = m_frameContexts[frameIndex];
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &readbackHeapProps,
+            D3D12_HEAP_FLAG_NONE,
+            &readbackDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            IID_PPV_ARGS(&frameContext.gpuTimestampReadback)));
+        frameContext.gpuTimestampReadback->SetName((L"GpuTimestampReadback " + std::to_wstring(frameIndex)).c_str());
+
+        if (m_benchmarkHarness &&
+            lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind))
+        {
+            m_qualityCounterTileCountX = (m_width + 15u) / 16u;
+            m_qualityCounterTileCountY = (m_height + 15u) / 16u;
+            m_qualityCounterTileCount = (std::max)(1u, m_qualityCounterTileCountX * m_qualityCounterTileCountY);
+            m_qualityCounterBufferSize = static_cast<UINT64>(m_qualityCounterTileCount) *
+                sizeof(lookdevpt::benchmark::QualityCounterTileV1);
+            auto qualityReadbackDesc = CD3DX12_RESOURCE_DESC::Buffer(m_qualityCounterBufferSize);
+            ThrowIfFailed(m_device->CreateCommittedResource(
+                &readbackHeapProps,
+                D3D12_HEAP_FLAG_NONE,
+                &qualityReadbackDesc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr,
+                IID_PPV_ARGS(&frameContext.qualityCounterReadback)));
+            frameContext.qualityCounterReadback->SetName(
+                (L"GpuQualityCounterReadback " + std::to_wstring(frameIndex)).c_str());
+        }
+    }
+    m_gpuTimingSupported = true;
 }
 
 void D3D12PathTracingBackend::CreateOutputResources()
@@ -4186,39 +5515,149 @@ void D3D12PathTracingBackend::CreateOutputResources()
     createDefaultTexture(outputDesc, &m_PathtracingOutput);
     m_PathtracingOutput->SetName(L"PathtracingOutput");
 
-    D3D12_RESOURCE_DESC accumulationDesc = CD3DX12_RESOURCE_DESC::Tex2D(AccumulationFormat, m_width, m_height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const DXGI_FORMAT accumulationFormat = m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill
+        ? ReferenceAccumulationFormat
+        : SignalFormat;
+    D3D12_RESOURCE_DESC accumulationDesc = CD3DX12_RESOURCE_DESC::Tex2D(accumulationFormat, m_width, m_height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const bool referenceOnlyResources = m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill;
+    // Reference output does not need temporal guides during ordinary use, but
+    // deterministic benchmark captures promise full-resolution AOVs from the
+    // same submitted frame. Keep only the guides/signals full in that case;
+    // all temporal denoiser histories remain 1x1 placeholders.
+    const bool benchmarkAovCapture = m_benchmarkHarness != nullptr;
+    const bool fullGuideResources = !referenceOnlyResources || benchmarkAovCapture;
+    const UINT guideWidth = fullGuideResources ? m_width : 1u;
+    const UINT guideHeight = fullGuideResources ? m_height : 1u;
+    const bool nrdResourceSet = !referenceOnlyResources && IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate();
+    const bool nativeExternalDenoiser = nrdResourceSet ||
+        (!referenceOnlyResources && IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction());
+    const bool internalResourceSet = !referenceOnlyResources &&
+        m_denoiseBackend != DenoiseBackend::Off && !nativeExternalDenoiser;
+    const UINT internalWidth = internalResourceSet ? guideWidth : 1u;
+    const UINT internalHeight = internalResourceSet ? guideHeight : 1u;
+    const UINT nrdGuideWidth = nrdResourceSet ? guideWidth : 1u;
+    const UINT nrdGuideHeight = nrdResourceSet ? guideHeight : 1u;
+    // The four NRD radiance resources are also the immutable A/B diffuse and
+    // specular histories of the internal fallback. The two backends are
+    // mutually exclusive, so this preserves lobe separation without adding
+    // another full-resolution allocation set.
+    const bool lobeRadianceResourceSet = nrdResourceSet || internalResourceSet;
+    const UINT lobeWidth = lobeRadianceResourceSet ? guideWidth : 1u;
+    const UINT lobeHeight = lobeRadianceResourceSet ? guideHeight : 1u;
+    D3D12_RESOURCE_DESC signalDesc = CD3DX12_RESOURCE_DESC::Tex2D(SignalFormat, guideWidth, guideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // Combined radiance is reconstructed from diffuse + specular + residual.
+    // Keep u17 descriptor-valid for shader ABI compatibility without paying
+    // for a redundant full-resolution copy of the same estimator.
+    D3D12_RESOURCE_DESC combinedSignalPlaceholderDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        SignalFormat, 1u, 1u, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC internalHistoryDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        SignalFormat, internalWidth, internalHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC internalHistoryControlsDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_R8G8B8A8_UNORM, internalWidth, internalHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC identityDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_R32_UINT, guideWidth, guideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const bool qualityDiagnosticsEnabled = m_benchmarkHarness &&
+        lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind);
+    const UINT qualityWidth = qualityDiagnosticsEnabled ? m_width : 1u;
+    const UINT qualityHeight = qualityDiagnosticsEnabled ? m_height : 1u;
+    D3D12_RESOURCE_DESC qualityContributionDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_R32_UINT, qualityWidth, qualityHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     createDefaultTexture(accumulationDesc, &m_accumulationOutput);
     m_accumulationOutput->SetName(L"PathtracingAccumulation");
-    createDefaultTexture(accumulationDesc, &m_denoiseAov0);
-    m_denoiseAov0->SetName(L"PathtracingDenoiseAov0");
-    createDefaultTexture(accumulationDesc, &m_denoiseAov1);
-    m_denoiseAov1->SetName(L"PathtracingDenoiseAov1");
-    createDefaultTexture(accumulationDesc, &m_denoiseAov2);
-    m_denoiseAov2->SetName(L"PathtracingDenoiseAov2");
-    createDefaultTexture(accumulationDesc, &m_reconstructionHistoryRadiance);
+    createDefaultTexture(signalDesc, &m_denoiseAov0);
+    m_denoiseAov0->SetName(L"SurfaceGuide A Normal ViewZ");
+    createDefaultTexture(signalDesc, &m_denoiseAov1);
+    m_denoiseAov1->SetName(L"SurfaceGuide A Albedo Roughness");
+    createDefaultTexture(signalDesc, &m_denoiseAov2);
+    m_denoiseAov2->SetName(L"SurfaceGuide A Motion Hit");
+    createDefaultTexture(internalHistoryDesc, &m_reconstructionHistoryRadiance);
     m_reconstructionHistoryRadiance->SetName(L"PathtracingReconstructionHistoryRadiance");
-    createDefaultTexture(accumulationDesc, &m_reconstructionHistoryMoments);
+    createDefaultTexture(internalHistoryDesc, &m_reconstructionHistoryMoments);
     m_reconstructionHistoryMoments->SetName(L"PathtracingReconstructionHistoryMoments");
-    createDefaultTexture(accumulationDesc, &m_reconstructionHistoryLength);
+    createDefaultTexture(internalHistoryControlsDesc, &m_reconstructionHistoryLength);
     m_reconstructionHistoryLength->SetName(L"PathtracingReconstructionHistoryLength");
-    createDefaultTexture(accumulationDesc, &m_previousDenoiseAov0);
-    m_previousDenoiseAov0->SetName(L"PathtracingPreviousDenoiseAov0");
-    createDefaultTexture(accumulationDesc, &m_previousDenoiseAov1);
-    m_previousDenoiseAov1->SetName(L"PathtracingPreviousDenoiseAov1");
-    createDefaultTexture(accumulationDesc, &m_previousDenoiseAov2);
-    m_previousDenoiseAov2->SetName(L"PathtracingPreviousDenoiseAov2");
-    createDefaultTexture(accumulationDesc, &m_signalCurrentRadiance);
-    m_signalCurrentRadiance->SetName(L"PathtracingSignalCurrentRadiance");
-    createDefaultTexture(accumulationDesc, &m_signalDirect);
-    m_signalDirect->SetName(L"PathtracingSignalDirect");
-    createDefaultTexture(accumulationDesc, &m_signalIndirect);
-    m_signalIndirect->SetName(L"PathtracingSignalIndirect");
-    createDefaultTexture(accumulationDesc, &m_signalResidual);
+    createDefaultTexture(internalHistoryDesc, &m_reconstructionHistoryRadianceB);
+    m_reconstructionHistoryRadianceB->SetName(L"PathtracingReconstructionHistoryRadianceB");
+    createDefaultTexture(internalHistoryDesc, &m_reconstructionHistoryMomentsB);
+    m_reconstructionHistoryMomentsB->SetName(L"PathtracingReconstructionHistoryMomentsB");
+    createDefaultTexture(internalHistoryControlsDesc, &m_reconstructionHistoryLengthB);
+    m_reconstructionHistoryLengthB->SetName(L"PathtracingReconstructionHistoryLengthB");
+    createDefaultTexture(signalDesc, &m_previousDenoiseAov0);
+    m_previousDenoiseAov0->SetName(L"SurfaceGuide B Normal ViewZ");
+    createDefaultTexture(signalDesc, &m_previousDenoiseAov1);
+    m_previousDenoiseAov1->SetName(L"SurfaceGuide B Albedo Roughness");
+    createDefaultTexture(signalDesc, &m_previousDenoiseAov2);
+    m_previousDenoiseAov2->SetName(L"SurfaceGuide B Motion Hit");
+    createDefaultTexture(identityDesc, &m_surfaceIdentity);
+    m_surfaceIdentity->SetName(L"SurfaceGuide A Identity Coverage");
+    createDefaultTexture(identityDesc, &m_previousSurfaceIdentity);
+    m_previousSurfaceIdentity->SetName(L"SurfaceGuide B Identity Coverage");
+    createDefaultTexture(qualityContributionDesc, &m_qualityContribution);
+    m_qualityContribution->SetName(qualityDiagnosticsEnabled
+        ? L"Benchmark Contribution Energy LogHalf2"
+        : L"Benchmark Contribution Energy Placeholder");
+    createDefaultTexture(combinedSignalPlaceholderDesc, &m_signalCurrentRadiance);
+    m_signalCurrentRadiance->SetName(L"Combined Signal ABI Placeholder");
+    createDefaultTexture(signalDesc, &m_signalDirect);
+    m_signalDirect->SetName(L"PathtracingSignalDiffuse");
+    createDefaultTexture(signalDesc, &m_signalIndirect);
+    m_signalIndirect->SetName(L"PathtracingSignalSpecular");
+    createDefaultTexture(signalDesc, &m_signalResidual);
     m_signalResidual->SetName(L"PathtracingSignalResidual");
-    createDefaultTexture(accumulationDesc, &m_denoisePing);
+    createDefaultTexture(internalHistoryDesc, &m_denoisePing);
     m_denoisePing->SetName(L"PathtracingDenoisePing");
-    createDefaultTexture(accumulationDesc, &m_denoisePong);
+    createDefaultTexture(internalHistoryDesc, &m_denoisePong);
     m_denoisePong->SetName(L"PathtracingDenoisePong");
+
+    D3D12_RESOURCE_DESC nrdMotionDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, nrdGuideWidth, nrdGuideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // NRD is built with NRD_NORMAL_ENCODING=2. Match its official packed
+    // normal/roughness contract instead of spending twice the bandwidth on
+    // an RGBA16F guide.
+    D3D12_RESOURCE_DESC nrdNormalRoughnessDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R10G10B10A2_UNORM, nrdGuideWidth, nrdGuideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC nrdViewZDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, nrdGuideWidth, nrdGuideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC nrdRadianceDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, lobeWidth, lobeHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    createDefaultTexture(nrdMotionDesc, &m_nrdMotion);
+    m_nrdMotion->SetName(L"NRD Motion");
+    createDefaultTexture(nrdNormalRoughnessDesc, &m_nrdNormalRoughness);
+    m_nrdNormalRoughness->SetName(L"NRD Normal Roughness");
+    createDefaultTexture(nrdViewZDesc, &m_nrdViewZ);
+    m_nrdViewZ->SetName(L"NRD ViewZ");
+    createDefaultTexture(nrdRadianceDesc, &m_nrdDiffRadianceHitDistance);
+    m_nrdDiffRadianceHitDistance->SetName(L"NRD Diffuse Radiance HitDistance");
+    createDefaultTexture(nrdRadianceDesc, &m_nrdSpecRadianceHitDistance);
+    m_nrdSpecRadianceHitDistance->SetName(L"NRD Specular Radiance HitDistance");
+    createDefaultTexture(nrdRadianceDesc, &m_nrdDiffDenoised);
+    m_nrdDiffDenoised->SetName(L"NRD Diffuse Denoised");
+    createDefaultTexture(nrdRadianceDesc, &m_nrdSpecDenoised);
+    m_nrdSpecDenoised->SetName(L"NRD Specular Denoised");
+    createDefaultTexture(signalDesc, &m_postDenoiseHdr);
+    m_postDenoiseHdr->SetName(L"Post Denoise HDR");
+    createDefaultTexture(signalDesc, &m_taaHistoryA);
+    m_taaHistoryA->SetName(L"TAA History A");
+    createDefaultTexture(signalDesc, &m_taaHistoryB);
+    m_taaHistoryB->SetName(L"TAA History B");
+    const bool finalTaaResourceSet = !referenceOnlyResources && m_qualitySettings.finalTaa;
+    if (finalTaaResourceSet)
+    {
+        // Progressive accumulation has no consumers after the final TAA pass.
+        // Reuse it as the sharpened HDR resolve target instead of retaining a
+        // fourth full-resolution temporal color surface.
+        m_finalResolvedHdr = m_accumulationOutput;
+    }
+    else
+    {
+        D3D12_RESOURCE_DESC finalResolvedHdrDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+            SignalFormat, 1u, 1u, 1, 1, 1, 0,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        createDefaultTexture(finalResolvedHdrDesc, &m_finalResolvedHdr);
+        m_finalResolvedHdr->SetName(L"Final Resolved HDR Placeholder");
+    }
+    D3D12_RESOURCE_DESC nrdConfidenceDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        DXGI_FORMAT_R8_UNORM, guideWidth, guideHeight, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    createDefaultTexture(nrdConfidenceDesc, &m_nrdDiffuseConfidence);
+    m_nrdDiffuseConfidence->SetName(L"NRD Diffuse History Confidence");
+    createDefaultTexture(nrdConfidenceDesc, &m_nrdSpecularConfidence);
+    m_nrdSpecularConfidence->SetName(L"NRD Specular History Confidence");
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC outputUav = {};
     outputUav.Format = BackBufferFormat;
@@ -4226,33 +5665,104 @@ void D3D12PathTracingBackend::CreateOutputResources()
     m_device->CreateUnorderedAccessView(m_PathtracingOutput.Get(), nullptr, &outputUav, CpuDescriptor(DescriptorOutputUav));
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC accumulationUav = {};
-    accumulationUav.Format = AccumulationFormat;
+    accumulationUav.Format = accumulationFormat;
     accumulationUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     m_device->CreateUnorderedAccessView(m_accumulationOutput.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorAccumulationUav));
-    m_device->CreateUnorderedAccessView(m_denoiseAov0.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorDenoiseAov0Uav));
-    m_device->CreateUnorderedAccessView(m_denoiseAov1.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorDenoiseAov1Uav));
-    m_device->CreateUnorderedAccessView(m_denoiseAov2.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorDenoiseAov2Uav));
-    m_device->CreateUnorderedAccessView(m_reconstructionHistoryRadiance.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorReconstructionHistoryRadianceUav));
-    m_device->CreateUnorderedAccessView(m_reconstructionHistoryMoments.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorReconstructionHistoryMomentsUav));
-    m_device->CreateUnorderedAccessView(m_reconstructionHistoryLength.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorReconstructionHistoryLengthUav));
-    m_device->CreateUnorderedAccessView(m_previousDenoiseAov0.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorPreviousDenoiseAov0Uav));
-    m_device->CreateUnorderedAccessView(m_previousDenoiseAov1.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorPreviousDenoiseAov1Uav));
-    m_device->CreateUnorderedAccessView(m_previousDenoiseAov2.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorPreviousDenoiseAov2Uav));
-    m_device->CreateUnorderedAccessView(m_signalCurrentRadiance.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorSignalCurrentRadianceUav));
-    m_device->CreateUnorderedAccessView(m_signalDirect.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorSignalDirectUav));
-    m_device->CreateUnorderedAccessView(m_signalIndirect.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorSignalIndirectUav));
-    m_device->CreateUnorderedAccessView(m_signalResidual.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorSignalResidualUav));
-    m_device->CreateUnorderedAccessView(m_denoisePing.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorDenoisePingUav));
-    m_device->CreateUnorderedAccessView(m_denoisePong.Get(), nullptr, &accumulationUav, CpuDescriptor(DescriptorDenoisePongUav));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC signalUav = accumulationUav;
+    signalUav.Format = SignalFormat;
+    m_device->CreateUnorderedAccessView(m_denoiseAov0.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorDenoiseAov0Uav));
+    m_device->CreateUnorderedAccessView(m_denoiseAov1.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorDenoiseAov1Uav));
+    m_device->CreateUnorderedAccessView(m_denoiseAov2.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorDenoiseAov2Uav));
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryRadiance.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorReconstructionHistoryRadianceUav));
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryMoments.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorReconstructionHistoryMomentsUav));
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryRadianceB.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorReconstructionHistoryRadianceBUav));
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryMomentsB.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorReconstructionHistoryMomentsBUav));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC historyControlsUav = signalUav;
+    historyControlsUav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryLength.Get(), nullptr, &historyControlsUav, CpuDescriptor(DescriptorReconstructionHistoryLengthUav));
+    m_device->CreateUnorderedAccessView(m_reconstructionHistoryLengthB.Get(), nullptr, &historyControlsUav, CpuDescriptor(DescriptorReconstructionHistoryLengthBUav));
+    m_device->CreateUnorderedAccessView(m_previousDenoiseAov0.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorPreviousDenoiseAov0Uav));
+    m_device->CreateUnorderedAccessView(m_previousDenoiseAov1.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorPreviousDenoiseAov1Uav));
+    m_device->CreateUnorderedAccessView(m_previousDenoiseAov2.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorPreviousDenoiseAov2Uav));
+    m_device->CreateUnorderedAccessView(m_signalCurrentRadiance.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorSignalCurrentRadianceUav));
+    m_device->CreateUnorderedAccessView(m_signalDirect.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorSignalDirectUav));
+    m_device->CreateUnorderedAccessView(m_signalIndirect.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorSignalIndirectUav));
+    m_device->CreateUnorderedAccessView(m_signalResidual.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorSignalResidualUav));
+    m_device->CreateUnorderedAccessView(m_denoisePing.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorDenoisePingUav));
+    m_device->CreateUnorderedAccessView(m_denoisePong.Get(), nullptr, &signalUav, CpuDescriptor(DescriptorDenoisePongUav));
 
-    m_restirReservoirElementCount = (std::max)(1u, m_width * m_height);
+    auto createTextureUav = [&](ID3D12Resource* resource, DXGI_FORMAT format, UINT slot)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+        uav.Format = format;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        m_device->CreateUnorderedAccessView(resource, nullptr, &uav, CpuDescriptor(slot));
+    };
+    createTextureUav(m_nrdMotion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorNrdMotionUav);
+    createTextureUav(m_nrdNormalRoughness.Get(), DXGI_FORMAT_R10G10B10A2_UNORM, DescriptorNrdNormalRoughnessUav);
+    createTextureUav(m_nrdViewZ.Get(), DXGI_FORMAT_R32_FLOAT, DescriptorNrdViewZUav);
+    createTextureUav(m_nrdDiffRadianceHitDistance.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorNrdDiffRadianceHitDistanceUav);
+    createTextureUav(m_nrdSpecRadianceHitDistance.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorNrdSpecRadianceHitDistanceUav);
+    createTextureUav(m_nrdDiffDenoised.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorNrdDiffDenoisedUav);
+    createTextureUav(m_nrdSpecDenoised.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorNrdSpecDenoisedUav);
+    createTextureUav(m_postDenoiseHdr.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorPostDenoiseHdrUav);
+    createTextureUav(m_taaHistoryA.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorTaaHistoryAUav);
+    createTextureUav(m_taaHistoryB.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorTaaHistoryBUav);
+    createTextureUav(m_nrdDiffuseConfidence.Get(), DXGI_FORMAT_R8_UNORM, DescriptorNrdDiffuseConfidenceUav);
+    createTextureUav(m_nrdSpecularConfidence.Get(), DXGI_FORMAT_R8_UNORM, DescriptorNrdSpecularConfidenceUav);
+    createTextureUav(m_surfaceIdentity.Get(), DXGI_FORMAT_R32_UINT, DescriptorSurfaceIdentityUav);
+    createTextureUav(m_previousSurfaceIdentity.Get(), DXGI_FORMAT_R32_UINT, DescriptorPreviousSurfaceIdentityUav);
+    createTextureUav(m_finalResolvedHdr.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, DescriptorFinalResolvedHdrUav);
+    createTextureUav(m_qualityContribution.Get(), DXGI_FORMAT_R32_UINT, DescriptorQualityContributionUav);
+
+    m_qualityCounterTileCountX = qualityDiagnosticsEnabled ? (m_width + 15u) / 16u : 1u;
+    m_qualityCounterTileCountY = qualityDiagnosticsEnabled ? (m_height + 15u) / 16u : 1u;
+    m_qualityCounterTileCount = (std::max)(1u, m_qualityCounterTileCountX * m_qualityCounterTileCountY);
+    m_qualityCounterBufferSize = static_cast<UINT64>(m_qualityCounterTileCount) *
+        sizeof(lookdevpt::benchmark::QualityCounterTileV1);
+    m_qualityCounterBuffer = CreateUavBuffer(
+        m_qualityCounterBufferSize,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        qualityDiagnosticsEnabled ? L"Benchmark Quality Counter Tiles" : L"Benchmark Quality Counter Placeholder");
+    D3D12_UNORDERED_ACCESS_VIEW_DESC qualityCounterUav = {};
+    qualityCounterUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    qualityCounterUav.Buffer.NumElements = m_qualityCounterTileCount;
+    qualityCounterUav.Buffer.StructureByteStride = sizeof(lookdevpt::benchmark::QualityCounterTileV1);
+    m_device->CreateUnorderedAccessView(
+        m_qualityCounterBuffer.Get(),
+        nullptr,
+        &qualityCounterUav,
+        CpuDescriptor(DescriptorQualityCounterUav));
+
+    // RTXDI DI uses two fixed physical reservoirs. Pass A reads history A and
+    // writes candidate+temporal scratch B; Pass B reads B and overwrites A
+    // only after every previous-history consumer has completed. Binding u2
+    // and u3 to A keeps the root ABI stable without descriptor rewrites or a
+    // 50 MiB/frame history copy.
+    const bool allocateFullRestirReservoirs =
+        m_rtxdiAvailable && m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi &&
+        UsesRestirDI(m_mode) && m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill;
+    const RtxdiReservoirLayout reservoirLayout = m_rtxdiBackendRuntime.CalculateReservoirLayout(m_width, m_height);
+    if (allocateFullRestirReservoirs && reservoirLayout.elementStride != RestirReservoirStride)
+    {
+        throw std::runtime_error("RTXDI packed DI reservoir ABI changed.");
+    }
+    m_restirReservoirElementCount = allocateFullRestirReservoirs ? (std::max)(1u, reservoirLayout.arrayPitch) : 1u;
     m_restirReservoirBufferSize = static_cast<UINT64>(m_restirReservoirElementCount) * RestirReservoirStride;
-    m_restirReservoirCurrent = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirReservoirCurrent");
-    m_restirReservoirHistory = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirReservoirHistory");
-    m_restirReservoirSpatial = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirReservoirSpatial");
-    m_restirDiReservoirCurrent = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirDiReservoirCurrent");
-    m_restirDiReservoirHistory = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirDiReservoirHistory");
-    m_restirDiReservoirSpatial = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RestirDiReservoirSpatial");
+    m_restirReservoirCurrent = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RTXDI DI History Output A");
+    if (allocateFullRestirReservoirs)
+    {
+        m_restirReservoirHistory = m_restirReservoirCurrent;
+        m_restirReservoirSpatial = CreateUavBuffer(m_restirReservoirBufferSize, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RTXDI DI Candidate Temporal Scratch B");
+    }
+    else
+    {
+        m_restirReservoirHistory = m_restirReservoirCurrent;
+        m_restirReservoirSpatial = m_restirReservoirCurrent;
+    }
+    m_restirDiReservoirCurrent = m_restirReservoirCurrent;
+    m_restirDiReservoirHistory = m_restirReservoirHistory;
+    m_restirDiReservoirSpatial = m_restirReservoirSpatial;
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC reservoirUav = {};
     reservoirUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -4264,16 +5774,84 @@ void D3D12PathTracingBackend::CreateOutputResources()
     m_device->CreateUnorderedAccessView(m_restirDiReservoirCurrent.Get(), nullptr, &reservoirUav, CpuDescriptor(DescriptorRestirDiCurrentUav));
     m_device->CreateUnorderedAccessView(m_restirDiReservoirHistory.Get(), nullptr, &reservoirUav, CpuDescriptor(DescriptorRestirDiHistoryUav));
     m_device->CreateUnorderedAccessView(m_restirDiReservoirSpatial.Get(), nullptr, &reservoirUav, CpuDescriptor(DescriptorRestirDiSpatialUav));
+
+    // Table 0 presents physical A as current and B as previous. Clone every
+    // binding (including the fixed two-buffer ReSTIR descriptors) into the odd
+    // table, then swap only SurfaceGuide slots. Both tables are immutable for
+    // their entire lifetime and are selected by the submitted-frame parity.
+    m_device->CopyDescriptorsSimple(
+        OutputTableDescriptorCount,
+        CpuDescriptor(m_alternateOutputTableBase),
+        CpuDescriptor(DescriptorOutputUav),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    m_device->CreateUnorderedAccessView(
+        m_previousDenoiseAov0.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorDenoiseAov0Uav));
+    m_device->CreateUnorderedAccessView(
+        m_previousDenoiseAov1.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorDenoiseAov1Uav));
+    m_device->CreateUnorderedAccessView(
+        m_previousDenoiseAov2.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorDenoiseAov2Uav));
+    m_device->CreateUnorderedAccessView(
+        m_denoiseAov0.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorPreviousDenoiseAov0Uav));
+    m_device->CreateUnorderedAccessView(
+        m_denoiseAov1.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorPreviousDenoiseAov1Uav));
+    m_device->CreateUnorderedAccessView(
+        m_denoiseAov2.Get(), nullptr, &signalUav,
+        CpuDescriptor(m_alternateOutputTableBase + DescriptorPreviousDenoiseAov2Uav));
+    createTextureUav(
+        m_previousSurfaceIdentity.Get(), DXGI_FORMAT_R32_UINT,
+        m_alternateOutputTableBase + DescriptorSurfaceIdentityUav);
+    createTextureUav(
+        m_surfaceIdentity.Get(), DXGI_FORMAT_R32_UINT,
+        m_alternateOutputTableBase + DescriptorPreviousSurfaceIdentityUav);
+
+    const std::array<ID3D12Resource*, 43> frameHistoryResources =
+    {
+        m_PathtracingOutput.Get(), m_accumulationOutput.Get(),
+        m_denoiseAov0.Get(), m_denoiseAov1.Get(), m_denoiseAov2.Get(),
+        m_reconstructionHistoryRadiance.Get(), m_reconstructionHistoryMoments.Get(), m_reconstructionHistoryLength.Get(),
+        m_reconstructionHistoryRadianceB.Get(), m_reconstructionHistoryMomentsB.Get(), m_reconstructionHistoryLengthB.Get(),
+        m_previousDenoiseAov0.Get(), m_previousDenoiseAov1.Get(), m_previousDenoiseAov2.Get(),
+        m_surfaceIdentity.Get(), m_previousSurfaceIdentity.Get(),
+        m_signalCurrentRadiance.Get(), m_signalDirect.Get(), m_signalIndirect.Get(), m_signalResidual.Get(),
+        m_denoisePing.Get(), m_denoisePong.Get(),
+        m_nrdMotion.Get(), m_nrdNormalRoughness.Get(), m_nrdViewZ.Get(),
+        m_nrdDiffRadianceHitDistance.Get(), m_nrdSpecRadianceHitDistance.Get(),
+        m_nrdDiffDenoised.Get(), m_nrdSpecDenoised.Get(),
+        m_postDenoiseHdr.Get(), m_taaHistoryA.Get(), m_taaHistoryB.Get(),
+        m_finalResolvedHdr.Get(),
+        m_qualityCounterBuffer.Get(), m_qualityContribution.Get(),
+        m_nrdDiffuseConfidence.Get(), m_nrdSpecularConfidence.Get(),
+        m_restirReservoirCurrent.Get(), m_restirReservoirHistory.Get(), m_restirReservoirSpatial.Get(),
+        m_restirDiReservoirCurrent.Get(), m_restirDiReservoirHistory.Get(), m_restirDiReservoirSpatial.Get(),
+    };
+    std::vector<ID3D12Resource*> uniqueResources;
+    uniqueResources.reserve(frameHistoryResources.size());
+    m_frameHistoryResourceBytes = 0;
+    for (ID3D12Resource* resource : frameHistoryResources)
+    {
+        if (!resource || std::find(uniqueResources.begin(), uniqueResources.end(), resource) != uniqueResources.end())
+        {
+            continue;
+        }
+        uniqueResources.push_back(resource);
+        const D3D12_RESOURCE_DESC resourceDesc = resource->GetDesc();
+        m_frameHistoryResourceBytes += m_device->GetResourceAllocationInfo(0, 1, &resourceDesc).SizeInBytes;
+    }
 }
 
 void D3D12PathTracingBackend::CreateGlobalRootSignature()
 {
     CD3DX12_DESCRIPTOR_RANGE uavRange;
-    uavRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 23, 0, 0);
+    uavRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, DescriptorVertexBuffer, 0, 0);
     CD3DX12_DESCRIPTOR_RANGE sceneBufferRange;
     sceneBufferRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 1, 0);
     CD3DX12_DESCRIPTOR_RANGE textureRange;
-    textureRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, static_cast<UINT>(m_scene.materials.size()) * TextureSlotCount + 1u, 0, 1);
+    textureRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, static_cast<UINT>(m_scene.materials.size()) * TextureSlotCount + 2u, 0, 1);
 
     CD3DX12_ROOT_PARAMETER rootParameters[RootParameterCount];
     rootParameters[RootOutputTable].InitAsDescriptorTable(1, &uavRange, D3D12_SHADER_VISIBILITY_ALL);
@@ -4313,7 +5891,7 @@ void D3D12PathTracingBackend::CreateSceneBuffers()
     m_vertexBuffer = CreateDefaultBuffer(m_scene.vertices.data(), m_scene.vertices.size() * sizeof(Bistro::Vertex), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"RtVertices");
     m_indexBuffer = CreateDefaultBuffer(m_scene.indices.data(), m_scene.indices.size() * sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"RtIndices");
     m_geometryBuffer = CreateDefaultBuffer(m_geometryRecords.data(), m_geometryRecords.size() * sizeof(Bistro::RtGeometryRecord), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"RtGeometryRecords");
-    m_lightBuffer = CreateDefaultBuffer(m_lights.data(), m_lights.size() * sizeof(Bistro::RtLight), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"RtLights");
+    CreateLightBuffer();
 
     D3D12_SHADER_RESOURCE_VIEW_DESC vertexSrv = {};
     vertexSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -4336,30 +5914,73 @@ void D3D12PathTracingBackend::CreateSceneBuffers()
     geometrySrv.Buffer.StructureByteStride = sizeof(Bistro::RtGeometryRecord);
     m_device->CreateShaderResourceView(m_geometryBuffer.Get(), &geometrySrv, CpuDescriptor(DescriptorGeometryBuffer));
 
+    const UINT constantSize = CalculateConstantBufferByteSize(sizeof(SceneConstantBuffer));
+    auto uploadHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    auto constantDesc = CD3DX12_RESOURCE_DESC::Buffer(constantSize);
+    for (UINT frameIndex = 0; frameIndex < FrameCount; ++frameIndex)
+    {
+        FrameContext& frameContext = m_frameContexts[frameIndex];
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &uploadHeapProps,
+            D3D12_HEAP_FLAG_NONE,
+            &constantDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr,
+            IID_PPV_ARGS(&frameContext.sceneConstantBuffer)));
+        frameContext.sceneConstantBuffer->SetName((L"SceneConstantBuffer " + std::to_wstring(frameIndex)).c_str());
+        ThrowIfFailed(frameContext.sceneConstantBuffer->Map(0, nullptr, reinterpret_cast<void**>(&frameContext.mappedSceneConstants)));
+    }
+}
+
+void D3D12PathTracingBackend::CreateLightBuffer()
+{
+    if (m_lights.empty())
+    {
+        m_lights.push_back(Bistro::RtLight{});
+        m_activeLightCount = 0;
+    }
+
+    m_lightBuffer = CreateDefaultBuffer(
+        m_lights.data(),
+        m_lights.size() * sizeof(Bistro::RtLight),
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        L"RtLights");
+
     D3D12_SHADER_RESOURCE_VIEW_DESC lightSrv = {};
     lightSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     lightSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     lightSrv.Buffer.NumElements = static_cast<UINT>(m_lights.size());
     lightSrv.Buffer.StructureByteStride = sizeof(Bistro::RtLight);
     m_device->CreateShaderResourceView(m_lightBuffer.Get(), &lightSrv, CpuDescriptor(DescriptorLightBuffer));
-
-    const UINT constantSize = CalculateConstantBufferByteSize(sizeof(SceneConstantBuffer));
-    auto uploadHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-    auto constantDesc = CD3DX12_RESOURCE_DESC::Buffer(constantSize);
-    ThrowIfFailed(m_device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &constantDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_sceneConstantBuffer)));
-    ThrowIfFailed(m_sceneConstantBuffer->Map(0, nullptr, reinterpret_cast<void**>(&m_mappedSceneConstants)));
 }
 
-UINT D3D12PathTracingBackend::CreateTextureResource(const std::wstring& path, bool srgb, const uint8_t fallback[4], std::map<std::wstring, UINT>& cache)
+UINT D3D12PathTracingBackend::CreateTextureResource(
+    const std::wstring& path,
+    bool srgb,
+    const uint8_t fallback[4],
+    std::map<std::wstring, UINT>& cache,
+    float alphaCoverageCutoff,
+    bool environmentRadiance)
 {
     std::wstring key = path.empty() ? (std::wstring(L"fallback:") + std::to_wstring(fallback[0]) + L"," + std::to_wstring(fallback[1]) + L"," + std::to_wstring(fallback[2]) + L"," + std::to_wstring(fallback[3]) + (srgb ? L":srgb" : L":linear")) : path + (srgb ? L":srgb" : L":linear");
+    if (alphaCoverageCutoff >= 0.0f)
+    {
+        key += L":coverage:" + std::to_wstring(alphaCoverageCutoff);
+    }
+    if (environmentRadiance)
+    {
+        key += L":environment-radiance";
+    }
     auto found = cache.find(key);
     if (found != cache.end())
     {
         return found->second;
     }
 
-    Bistro::TextureData image = Bistro::LoadTextureD3D12(path, srgb, fallback);
+    Bistro::TextureData image = environmentRadiance
+        ? Bistro::LoadEnvironmentRadianceTexture(path, fallback)
+        : Bistro::LoadTextureD3D12(path, srgb, fallback, alphaCoverageCutoff);
     GpuTexture texture;
     texture.path = path;
     texture.format = image.format;
@@ -4398,6 +6019,75 @@ UINT D3D12PathTracingBackend::CreateTextureResource(const std::wstring& path, bo
     return index;
 }
 
+void D3D12PathTracingBackend::CreateMaterialBuffer()
+{
+    m_rtMaterials.resize(m_scene.materials.size());
+    m_materialTextureExists.resize(m_scene.materials.size());
+    for (size_t materialIndex = 0; materialIndex < m_scene.materials.size(); ++materialIndex)
+    {
+        const Bistro::Material& material = m_scene.materials[materialIndex];
+        auto& textureExists = m_materialTextureExists[materialIndex];
+        for (UINT slot = 0; slot < TextureSlotCount; ++slot)
+        {
+            std::error_code existsError;
+            textureExists[slot] = !material.textures[slot].empty() &&
+                std::filesystem::exists(material.textures[slot], existsError) && !existsError;
+        }
+        Bistro::RtMaterial rtMaterial{};
+        rtMaterial.baseColorFactor = material.baseColorFactor;
+        rtMaterial.emissiveFactor = material.emissiveFactor;
+        rtMaterial.textureBaseIndex = static_cast<uint32_t>(materialIndex * TextureSlotCount);
+        rtMaterial.alphaMasked = material.alphaMasked ? 1u : 0u;
+        rtMaterial.alphaCutoff = material.alphaCutoff;
+        rtMaterial.normalStrength = material.normalStrength;
+        rtMaterial.roughnessFactor = material.roughnessFactor;
+        rtMaterial.metallicFactor = material.metallicFactor;
+        rtMaterial.occlusionStrength = material.occlusionStrength;
+        uint32_t materialFeatures = material.packedOcclusionRoughnessMetallic
+            ? Bistro::RtMaterialFeaturePackedOcclusionRoughnessMetallic
+            : 0u;
+        if (textureExists[Bistro::TextureSlotBaseColor])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureBaseColorTexture;
+        }
+        if (textureExists[Bistro::TextureSlotNormal])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureNormalTexture;
+        }
+        if (textureExists[Bistro::TextureSlotRoughness])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureRoughnessTexture;
+        }
+        if (textureExists[Bistro::TextureSlotMetallic])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureMetallicTexture;
+        }
+        if (textureExists[Bistro::TextureSlotOcclusion])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureOcclusionTexture;
+        }
+        if (textureExists[Bistro::TextureSlotEmissive])
+        {
+            materialFeatures |= Bistro::RtMaterialFeatureEmissiveTexture;
+        }
+        rtMaterial.materialFeatures = materialFeatures;
+        m_rtMaterials[materialIndex] = rtMaterial;
+    }
+
+    m_materialBuffer = CreateDefaultBuffer(
+        m_rtMaterials.data(),
+        m_rtMaterials.size() * sizeof(Bistro::RtMaterial),
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        L"RtMaterials");
+    D3D12_SHADER_RESOURCE_VIEW_DESC materialSrv = {};
+    materialSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    materialSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    materialSrv.Buffer.NumElements = static_cast<UINT>(m_rtMaterials.size());
+    materialSrv.Buffer.StructureByteStride = sizeof(Bistro::RtMaterial);
+    m_device->CreateShaderResourceView(m_materialBuffer.Get(), &materialSrv, CpuDescriptor(DescriptorMaterialBuffer));
+}
+
 void D3D12PathTracingBackend::CreateTextures()
 {
     const uint8_t white[] = { 255, 255, 255, 255 };
@@ -4408,13 +6098,16 @@ void D3D12PathTracingBackend::CreateTextures()
     const uint8_t environmentFallback[] = { 35, 68, 110, 255 };
     std::map<std::wstring, UINT> cache;
     m_materialTextureIndices.resize(m_scene.materials.size());
-    m_rtMaterials.resize(m_scene.materials.size());
 
     for (size_t materialIndex = 0; materialIndex < m_scene.materials.size(); ++materialIndex)
     {
         const Bistro::Material& material = m_scene.materials[materialIndex];
         auto& indices = m_materialTextureIndices[materialIndex];
-        indices[Bistro::TextureSlotBaseColor] = CreateTextureResource(material.textures[Bistro::TextureSlotBaseColor], true, white, cache);
+        const float alphaCoverageCutoff = material.alphaMasked
+            ? std::clamp(material.alphaCutoff / std::max(material.baseColorFactor.w, 1.0e-6f), 0.0f, 1.0f)
+            : -1.0f;
+        indices[Bistro::TextureSlotBaseColor] = CreateTextureResource(
+            material.textures[Bistro::TextureSlotBaseColor], true, white, cache, alphaCoverageCutoff);
         indices[Bistro::TextureSlotNormal] = CreateTextureResource(material.textures[Bistro::TextureSlotNormal], false, normal, cache);
         indices[Bistro::TextureSlotRoughness] = CreateTextureResource(material.textures[Bistro::TextureSlotRoughness], false, roughness, cache);
         indices[Bistro::TextureSlotMetallic] = CreateTextureResource(material.textures[Bistro::TextureSlotMetallic], false, metallic, cache);
@@ -4433,21 +6126,10 @@ void D3D12PathTracingBackend::CreateTextures()
             m_device->CreateShaderResourceView(texture.resource.Get(), &srvDesc, CpuDescriptor(DescriptorTextureBase + static_cast<UINT>(materialIndex) * TextureSlotCount + slot));
         }
 
-        Bistro::RtMaterial rtMaterial{};
-        rtMaterial.baseColorFactor = material.baseColorFactor;
-        rtMaterial.emissiveFactor = material.emissiveFactor;
-        rtMaterial.textureBaseIndex = static_cast<uint32_t>(materialIndex * TextureSlotCount);
-        rtMaterial.alphaMasked = material.alphaMasked ? 1u : 0u;
-        rtMaterial.alphaCutoff = material.alphaCutoff;
-        rtMaterial.normalStrength = material.normalStrength;
-        rtMaterial.roughnessFactor = material.roughnessFactor;
-        rtMaterial.metallicFactor = material.metallicFactor;
-        rtMaterial.occlusionStrength = material.occlusionStrength;
-        rtMaterial.packedOcclusionRoughnessMetallic = material.packedOcclusionRoughnessMetallic ? 1u : 0u;
-        m_rtMaterials[materialIndex] = rtMaterial;
     }
 
-    const UINT environmentTexture = CreateTextureResource(m_environmentTexturePath, false, environmentFallback, cache);
+    const UINT environmentTexture = CreateTextureResource(
+        m_environmentTexturePath, false, environmentFallback, cache, -1.0f, true);
     m_environmentDescriptorIndex = static_cast<UINT>(m_scene.materials.size()) * TextureSlotCount;
     const GpuTexture& environment = m_textures[environmentTexture];
     D3D12_SHADER_RESOURCE_VIEW_DESC environmentSrv = {};
@@ -4458,13 +6140,56 @@ void D3D12PathTracingBackend::CreateTextures()
     environmentSrv.Texture2D.MostDetailedMip = 0;
     m_device->CreateShaderResourceView(environment.resource.Get(), &environmentSrv, CpuDescriptor(DescriptorTextureBase + m_environmentDescriptorIndex));
 
-    m_materialBuffer = CreateDefaultBuffer(m_rtMaterials.data(), m_rtMaterials.size() * sizeof(Bistro::RtMaterial), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"RtMaterials");
-    D3D12_SHADER_RESOURCE_VIEW_DESC materialSrv = {};
-    materialSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    materialSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    materialSrv.Buffer.NumElements = static_cast<UINT>(m_rtMaterials.size());
-    materialSrv.Buffer.StructureByteStride = sizeof(Bistro::RtMaterial);
-    m_device->CreateShaderResourceView(m_materialBuffer.Get(), &materialSrv, CpuDescriptor(DescriptorMaterialBuffer));
+    const Bistro::TextureData environmentImportanceSource = Bistro::LoadEnvironmentImportanceSource(
+        m_environmentTexturePath, environmentFallback);
+    std::vector<Bistro::EnvironmentAliasEntry> environmentAlias = Bistro::BuildEnvironmentAliasTable(environmentImportanceSource);
+    if (environmentAlias.empty())
+    {
+        environmentAlias.push_back({});
+    }
+    LogDiagnostic(
+        "Environment importance alias: " + std::to_string(std::max(environmentImportanceSource.width, 1u))
+        + "x" + std::to_string(std::max(environmentImportanceSource.height, 1u))
+        + ", " + std::to_string(environmentAlias.size()) + " entries.");
+
+    GpuTexture aliasTexture;
+    aliasTexture.path = m_environmentTexturePath;
+    aliasTexture.format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    aliasTexture.width = std::max(environmentImportanceSource.width, 1u);
+    aliasTexture.height = std::max(environmentImportanceSource.height, 1u);
+    aliasTexture.mipLevels = 1;
+    const D3D12_RESOURCE_DESC aliasDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+        aliasTexture.format, aliasTexture.width, aliasTexture.height, 1, 1);
+    const auto defaultHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    ThrowIfFailed(m_device->CreateCommittedResource(
+        &defaultHeapProps, D3D12_HEAP_FLAG_NONE, &aliasDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&aliasTexture.resource)));
+    const UINT64 aliasUploadSize = GetRequiredIntermediateSize(aliasTexture.resource.Get(), 0, 1);
+    const auto uploadHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    const auto aliasUploadDesc = CD3DX12_RESOURCE_DESC::Buffer(aliasUploadSize);
+    ThrowIfFailed(m_device->CreateCommittedResource(
+        &uploadHeapProps, D3D12_HEAP_FLAG_NONE, &aliasUploadDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&aliasTexture.upload)));
+    D3D12_SUBRESOURCE_DATA aliasSubresource{};
+    aliasSubresource.pData = environmentAlias.data();
+    aliasSubresource.RowPitch = static_cast<LONG_PTR>(aliasTexture.width * sizeof(Bistro::EnvironmentAliasEntry));
+    aliasSubresource.SlicePitch = aliasSubresource.RowPitch * aliasTexture.height;
+    UpdateSubresources(m_commandList.Get(), aliasTexture.resource.Get(), aliasTexture.upload.Get(), 0, 0, 1, &aliasSubresource);
+    const auto aliasReadyBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+        aliasTexture.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_commandList->ResourceBarrier(1, &aliasReadyBarrier);
+    m_textures.push_back(aliasTexture);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrv{};
+    aliasSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    aliasSrv.Format = aliasTexture.format;
+    aliasSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    aliasSrv.Texture2D.MipLevels = 1;
+    m_device->CreateShaderResourceView(
+        aliasTexture.resource.Get(), &aliasSrv,
+        CpuDescriptor(DescriptorTextureBase + m_environmentDescriptorIndex + 1u));
+
+    CreateMaterialBuffer();
 }
 
 void D3D12PathTracingBackend::CreatePathtracingStateObject()
@@ -4498,8 +6223,14 @@ void D3D12PathTracingBackend::CreatePathtracingStateObject()
     shadowHitGroup->SetAnyHitShaderImport(ShadowAnyHitShaderName);
     shadowHitGroup->SetHitGroupType(D3D12_HIT_GROUP_TYPE_TRIANGLES);
 
+    // RayGen can invoke both the 32-byte path TraceRay call and the 12-byte
+    // shadow TraceRay call. DXR requires every shader reachable from that
+    // call graph to use a compatible shader configuration, so associating two
+    // different payload maxima makes CreateStateObject fail with E_INVALIDARG.
+    // The payload values themselves remain 32 and 12 bytes in HLSL; this
+    // pipeline-wide maximum only declares the largest reachable payload.
     auto shaderConfig = pipeline.CreateSubobject<CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT>();
-    shaderConfig->Config(192, sizeof(XMFLOAT2));
+    shaderConfig->Config(sizeof(PathPayloadAbi), sizeof(XMFLOAT2));
 
     auto globalRootSignature = pipeline.CreateSubobject<CD3DX12_GLOBAL_ROOT_SIGNATURE_SUBOBJECT>();
     globalRootSignature->SetRootSignature(m_globalRootSignature.Get());
@@ -4513,33 +6244,33 @@ void D3D12PathTracingBackend::CreatePathtracingStateObject()
 
 void D3D12PathTracingBackend::CreateRestirReusePipeline()
 {
-    if (!UsesRestirReuse(m_mode))
+    m_rtxdiDiCandidatePipeline.Reset();
+    m_rtxdiDiSpatialPipeline.Reset();
+    if (!m_rtxdiAvailable || m_qualitySettings.restirBackend != rb::RestirBackend::Rtxdi ||
+        !UsesRestirDI(m_mode) || m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill)
     {
         return;
     }
 
     const std::wstring exeDir = GetAssetFullPath(L"");
-    byte* shaderData = nullptr;
-    UINT shaderSize = 0;
-    ThrowIfFailed(ReadDataFromFile((exeDir + RestirReuseShaderFileName()).c_str(), &shaderData, &shaderSize));
-    std::vector<UINT8> shader(shaderData, shaderData + shaderSize);
-    free(shaderData);
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-    desc.pRootSignature = m_globalRootSignature.Get();
-    desc.CS = CD3DX12_SHADER_BYTECODE(shader.data(), shader.size());
-    ThrowIfFailed(m_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&m_restirReusePipeline)));
-
-    if (m_mode == PathTracingMode::ReSTIRCombined)
+    auto createPipeline = [&](const wchar_t* fileName, ComPtr<ID3D12PipelineState>& pipeline)
     {
-        shaderData = nullptr;
-        shaderSize = 0;
-        ThrowIfFailed(ReadDataFromFile((exeDir + RestirDiReuseShaderFileName()).c_str(), &shaderData, &shaderSize));
-        std::vector<UINT8> diShader(shaderData, shaderData + shaderSize);
+        byte* shaderData = nullptr;
+        UINT shaderSize = 0;
+        ThrowIfFailed(ReadDataFromFile((exeDir + fileName).c_str(), &shaderData, &shaderSize));
+        std::vector<UINT8> shader(shaderData, shaderData + shaderSize);
         free(shaderData);
-        desc.CS = CD3DX12_SHADER_BYTECODE(diShader.data(), diShader.size());
-        ThrowIfFailed(m_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&m_restirDiReusePipeline)));
-    }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+        desc.pRootSignature = m_globalRootSignature.Get();
+        desc.CS = CD3DX12_SHADER_BYTECODE(shader.data(), shader.size());
+        ThrowIfFailed(m_device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+    };
+
+    // Candidate.cso is fused candidate+temporal Pass A. Spatial.cso is fused
+    // spatial+visibility+shade Pass B. The two legacy entry points remain
+    // shader-build compatible but no longer need PSOs or dispatches.
+    createPipeline(L"RtxdiDiCandidate.cso", m_rtxdiDiCandidatePipeline);
+    createPipeline(L"RtxdiDiSpatial.cso", m_rtxdiDiSpatialPipeline);
 }
 
 void D3D12PathTracingBackend::CreateDenoisePipeline()
@@ -4565,6 +6296,10 @@ void D3D12PathTracingBackend::CreateDenoisePipeline()
         createPipeline(L"PathTracingDenoiseAtrous" + std::to_wstring(i) + L".cso", m_denoiseAtrousPipelines[i]);
     }
     createPipeline(L"PathTracingDenoiseComposite.cso", m_denoiseCompositePipeline);
+    createPipeline(L"PathTracingNrdPrepare.cso", m_nrdPreparePipeline);
+    createPipeline(L"PathTracingNrdComposite.cso", m_nrdCompositePipeline);
+    createPipeline(L"PathTracingFinalTaa.cso", m_finalTaaPipeline);
+    createPipeline(L"PathTracingQualityCounters.cso", m_qualityCounterPipeline);
 }
 
 void D3D12PathTracingBackend::BuildAccelerationStructures()
@@ -4582,7 +6317,11 @@ void D3D12PathTracingBackend::BuildAccelerationStructures()
         desc.Triangles.IndexBuffer = m_indexBuffer->GetGPUVirtualAddress() + draw.startIndex * sizeof(uint32_t);
         desc.Triangles.IndexCount = draw.indexCount;
         desc.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
-        desc.Flags = m_scene.materials[draw.materialIndex].alphaMasked ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        const bool alphaMasked = draw.materialIndex < m_scene.materials.size() &&
+            m_scene.materials[draw.materialIndex].alphaMasked;
+        desc.Flags = alphaMasked
+            ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+            : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
         geometryDescs.push_back(desc);
     }
 
@@ -4678,6 +6417,19 @@ void D3D12PathTracingBackend::CreateShaderTables()
 
 void D3D12PathTracingBackend::OnUpdate()
 {
+    const auto cpuUpdateStart = std::chrono::steady_clock::now();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuFrameStart = cpuUpdateStart;
+        m_benchmarkCpuFenceWaitMs = 0.0;
+        m_benchmarkCpuUpdateMs = 0.0;
+        m_benchmarkCpuMcpMs = 0.0;
+        m_benchmarkCpuUiMs = 0.0;
+        m_benchmarkCpuCommandRecordingMs = 0.0;
+        m_benchmarkCpuPresentMs = 0.0;
+        m_benchmarkCpuNrdRecordingMs = 0.0;
+    }
+
     if (m_resizePending)
     {
         m_resizePending = false;
@@ -4774,48 +6526,131 @@ void D3D12PathTracingBackend::OnUpdate()
             LogDiagnostic("Pending environment load failed: " + diagnostics);
         }
     }
-    if (m_pendingGpuResourceRefresh)
+    if (m_pendingGpuResourceRefresh != PendingGpuResourceRefresh::None)
     {
-        m_pendingGpuResourceRefresh = false;
-        LogDiagnostic("Pending GPU resource refresh.");
-        WaitForPreviousFrame();
-        CreateGpuResourcesForCurrentScene();
+        const PendingGpuResourceRefresh refresh = m_pendingGpuResourceRefresh;
+        m_pendingGpuResourceRefresh = PendingGpuResourceRefresh::None;
+        if (refresh == PendingGpuResourceRefresh::FullScene)
+        {
+            LogDiagnostic("Pending full-scene GPU resource refresh.");
+            CreateGpuResourcesForCurrentScene();
+        }
+        else
+        {
+            const bool reloadTextures = refresh == PendingGpuResourceRefresh::MaterialTextures;
+            LogDiagnostic(reloadTextures
+                ? "Pending material texture GPU refresh."
+                : "Pending material data GPU refresh.");
+            RefreshEditableGpuResources(reloadTextures, true);
+        }
         m_projectDirty = true;
     }
 
+    const auto mcpCommandStart = std::chrono::steady_clock::now();
     ProcessMcpCommands();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuMcpMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - mcpCommandStart).count();
+    }
 
     const auto now = std::chrono::steady_clock::now();
-    const float deltaSeconds = std::chrono::duration<float>(now - m_lastUpdate).count();
+    if (m_minimized)
+    {
+        // OnRender has no submission while minimized. Do not advance temporal
+        // parity, jitter, previous matrices, or sample blocks without a GPU
+        // frame that actually writes the corresponding current histories.
+        m_lastUpdate = now;
+        const auto mcpSnapshotStart = std::chrono::steady_clock::now();
+        UpdateMcpSnapshots();
+        if (m_benchmarkHarness && !m_benchmarkFinished)
+        {
+            m_benchmarkCpuMcpMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - mcpSnapshotStart).count();
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - cpuUpdateStart).count();
+            m_benchmarkCpuUpdateMs = (std::max)(elapsed - m_benchmarkCpuFenceWaitMs, 0.0);
+        }
+        return;
+    }
+    float deltaSeconds = std::chrono::duration<float>(now - m_lastUpdate).count();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        if (!m_benchmarkHarness->GetFramePlan(m_benchmarkFrameIndex, m_benchmarkFramePlan, m_benchmarkDiagnostics))
+        {
+            throw std::runtime_error(m_benchmarkDiagnostics);
+        }
+        const auto& pose = m_benchmarkFramePlan.camera;
+        m_camera.Reset(XMFLOAT3(pose.position[0], pose.position[1], pose.position[2]), pose.yaw, pose.pitch);
+        m_camera.SetActive(false);
+        deltaSeconds = static_cast<float>(m_benchmarkFramePlan.deltaSeconds);
+        if (pose.cut)
+        {
+            InvalidateHistory(rb::FrameChangeMask::CameraCut);
+        }
+    }
+    else
+    {
+        m_camera.SetActive(GetForegroundWindow() == Win32Application::GetHwnd());
+        m_camera.Update(deltaSeconds);
+    }
     m_lastUpdate = now;
-    m_camera.SetActive(GetForegroundWindow() == Win32Application::GetHwnd());
-    m_camera.Update(deltaSeconds);
     UpdateConstantBuffer(deltaSeconds);
+    const auto mcpSnapshotStart = std::chrono::steady_clock::now();
     UpdateMcpSnapshots();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuMcpMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - mcpSnapshotStart).count();
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - cpuUpdateStart).count();
+        m_benchmarkCpuUpdateMs = (std::max)(elapsed - m_benchmarkCpuFenceWaitMs, 0.0);
+    }
 }
 
 void D3D12PathTracingBackend::UpdateConstantBuffer(float)
 {
-    if (HasAccumulationStateChanged())
-    {
-        ResetAccumulation();
-    }
+    WaitForFrameContext(m_frameIndex);
 
     const float aspectRatio = static_cast<float>(m_width) / static_cast<float>(m_height);
     XMMATRIX view = m_camera.GetViewMatrix();
     XMMATRIX projection = XMMatrixPerspectiveFovLH(XMConvertToRadians(60.0f), aspectRatio, 0.1f, 10000.0f);
     XMMATRIX viewProjection = view * projection;
     XMMATRIX inverseViewProjection = XMMatrixInverse(nullptr, viewProjection);
+    const XMFLOAT4X4 previousNrdViewToClip = m_nrdViewToClip;
+    const XMFLOAT4X4 previousNrdWorldToView = m_nrdWorldToView;
+    XMFLOAT4X4 currentNrdViewToClip{};
+    XMFLOAT4X4 currentNrdWorldToView{};
+    // DirectXMath uses row vectors and XMFLOAT4X4 stores rows contiguously.
+    // NRD consumes column vectors from column-major memory, so the same bytes
+    // already describe the mathematically transposed transform NRD needs.
+    // Explicitly transposing here would therefore transpose the transform twice.
+    XMStoreFloat4x4(&currentNrdViewToClip, projection);
+    XMStoreFloat4x4(&currentNrdWorldToView, view);
+    m_nrdViewToClip = currentNrdViewToClip;
+    m_nrdWorldToView = currentNrdWorldToView;
+    m_nrdViewToClipPrev = m_hasPreviousViewProjection ? previousNrdViewToClip : currentNrdViewToClip;
+    m_nrdWorldToViewPrev = m_hasPreviousViewProjection ? previousNrdWorldToView : currentNrdWorldToView;
 
+    const XMFLOAT4 framePreviousCameraMotionState = m_previousCameraMotionState;
+    const float framePreviousCameraPitch = m_previousCameraMotionPitch;
     UpdateCameraMotionState();
+    UpdateRayBudget();
+
+    // HasAccumulationStateChanged consumes m_resetAccumulationRequested.
+    // Calling the public ResetAccumulation() here would set that request again
+    // and create a permanent reset loop (the reference sample count would stay
+    // at one forever). Apply the consumed reset directly, after the dynamic ray
+    // budget has selected this frame's integrand, so a budget transition is not
+    // discovered one frame late.
+    if (HasAccumulationStateChanged())
+    {
+        m_accumulatedFrames = 0;
+        m_validHistoryDomains &= ~rb::HistoryDomain::ReferenceAccumulation;
+    }
 
     const XMFLOAT4X4 previousViewProjection = m_previousViewProjection;
     float jitterStrength = 1.0f;
-    if (m_temporalStabilityEnabled)
-    {
-        const float stopBlend = std::clamp(static_cast<float>(m_framesSinceCameraMotion) / 4.0f, 0.0f, 1.0f);
-        jitterStrength = m_cameraMotionAmount > 0.001f ? m_movingJitterScale : std::lerp(m_movingJitterScale, 1.0f, stopBlend);
-    }
     if (!m_cameraJitter || m_jitterMode == JitterMode::Off)
     {
         jitterStrength = 0.0f;
@@ -4823,15 +6658,21 @@ void D3D12PathTracingBackend::UpdateConstantBuffer(float)
     m_currentJitterStrength = std::clamp(jitterStrength, 0.0f, 1.0f);
 
     uint32_t jitterIndex = (m_frameCounter & 1023u) + 1u;
-    if (m_jitterMode == JitterMode::Stable16)
+    if (m_jitterMode == JitterMode::Stable32)
     {
-        jitterIndex = (m_frameCounter & 15u) + 1u;
+        jitterIndex = (m_frameCounter & 31u) + 1u;
     }
     const XMFLOAT2 baseJitter(Halton(jitterIndex, 2) - 0.5f, Halton(jitterIndex, 3) - 0.5f);
     m_currentJitter = m_currentJitterStrength > 0.0f
         ? XMFLOAT2(baseJitter.x * m_currentJitterStrength, baseJitter.y * m_currentJitterStrength)
         : XMFLOAT2(0.0f, 0.0f);
-    const bool temporalHistoryValid = m_temporalStabilityEnabled && m_denoiseHistoryValid && !m_resetDenoiseHistoryRequested;
+    const rb::HistoryDomain denoiserHistoryDomains = rb::HistoryDomain::Surface | rb::HistoryDomain::Denoiser;
+    const bool temporalHistoryValid = m_temporalStabilityEnabled &&
+        rb::HasAll(m_validHistoryDomains, denoiserHistoryDomains) &&
+        m_denoiseHistoryValid && !m_resetDenoiseHistoryRequested;
+    const float taaDenoiserMaturity = temporalHistoryValid
+        ? std::clamp(static_cast<float>(m_framesSinceCameraMotion) / 32.0f, 0.0f, 1.0f)
+        : 0.0f;
 
     SceneConstantBuffer constants{};
     XMStoreFloat4x4(&constants.inverseViewProjection, inverseViewProjection);
@@ -4849,9 +6690,18 @@ void D3D12PathTracingBackend::UpdateConstantBuffer(float)
     constants.skyGroundColor = XMFLOAT4(m_skyGroundColor[0], m_skyGroundColor[1], m_skyGroundColor[2], 0.0f);
     constants.skyOptions = XMFLOAT4(m_sunIntensity, m_sunAngularRadius, m_skyGroundBlend, m_skyEnabled ? 1.0f : 0.0f);
     constants.rayOptions = XMFLOAT4(m_rayTMin, m_rayTMax, static_cast<float>(m_width), static_cast<float>(m_height));
-    constants.frameOptions = XMFLOAT4(static_cast<float>(m_accumulatedFrames), static_cast<float>(m_maxAccumulatedFrames), m_freezeAccumulation ? 1.0f : 0.0f, static_cast<float>(m_frameCounter));
+    // Keep the submitted-frame serial as an integer in the shared ABI. A float
+    // loses odd/even precision after 2^24 submissions and would otherwise pin
+    // temporal ping-pong selection to one side during long-running sessions.
+    constants.frameOptions = XMUINT4(
+        m_accumulatedFrames,
+        static_cast<uint32_t>(std::max(m_maxAccumulatedFrames, 1)),
+        m_freezeAccumulation ? 1u : 0u,
+        m_frameCounter);
     constants.giOptions = XMFLOAT4(static_cast<float>(m_giSamplesPerFrame), m_giRadianceClamp, m_giTemporalClampScale, m_giTemporalClampMin);
-    constants.pathOptions = XMFLOAT4(static_cast<float>(m_maxPathBounces), static_cast<float>(m_minPathBounces), static_cast<float>(m_restirCandidateSamples), UsesRestirReuse(m_mode) ? 1.0f : 0.0f);
+    const bool useRestir = m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        m_rtxdiAvailable && m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi && UsesRestirDI(m_mode);
+    constants.pathOptions = XMFLOAT4(static_cast<float>(m_maxPathBounces), static_cast<float>(m_minPathBounces), static_cast<float>(m_restirCandidateSamples), useRestir ? 1.0f : 0.0f);
     constants.restirOptions = XMFLOAT4(m_restirTemporalReuse ? 1.0f : 0.0f, static_cast<float>(m_restirSpatialReusePasses), static_cast<float>(m_restirSpatialRadius), m_restirMClamp);
     const bool combinedRestir = m_mode == PathTracingMode::ReSTIRCombined;
     constants.restirDiOptions = XMFLOAT4(
@@ -4860,33 +6710,141 @@ void D3D12PathTracingBackend::UpdateConstantBuffer(float)
         static_cast<float>(combinedRestir ? m_restirDiCandidateSamples : m_restirCandidateSamples),
         combinedRestir ? m_restirDiMClamp : m_restirMClamp);
     constants.lightOptions = XMFLOAT4(static_cast<float>(m_activeLightCount), m_emissiveLightsEnabled ? m_emissiveLightIntensity : 0.0f, m_proceduralLightsEnabled ? m_proceduralLightIntensity : 0.0f, static_cast<float>(m_environmentDescriptorIndex));
-    constants.environmentOptions = XMFLOAT4(m_environmentMapEnabled ? 1.0f : 0.0f, m_environmentIntensity, m_environmentRotation, 0.0f);
+    constants.environmentOptions = XMFLOAT4(
+        m_environmentMapEnabled ? 1.0f : 0.0f,
+        m_environmentIntensity,
+        m_environmentRotation,
+        static_cast<float>(static_cast<uint32_t>(m_validHistoryDomains)));
     constants.denoiseOptions = XMFLOAT4(ShouldRunInternalDenoiser() ? 1.0f : 0.0f, static_cast<float>(m_denoiserSpatialIterations), m_denoiserNormalSigma, m_denoiserDepthSigma);
-    constants.denoiseOptions2 = XMFLOAT4(m_denoiserLuminanceSigma, m_denoiserAlbedoSigma, m_denoiserStrength, 0.0f);
+    const float taaSettleProgress = std::clamp(
+        static_cast<float>(m_framesSinceCameraMotion) /
+            static_cast<float>((std::max)(m_qualitySettings.rayBudget.settleFrames, 1u)),
+        0.0f,
+        1.0f);
+    constants.denoiseOptions2 = XMFLOAT4(
+        m_denoiserLuminanceSigma,
+        m_denoiserAlbedoSigma,
+        m_denoiserStrength,
+        taaSettleProgress);
     constants.jitterOptions = XMFLOAT4(m_currentJitter.x, m_currentJitter.y, m_previousJitter.x, m_previousJitter.y);
     constants.reconstructionOptions = XMFLOAT4(m_realtimeReconstruction ? 1.0f : 0.0f, static_cast<float>(m_reconstructionMaxHistoryFrames), m_temporalAlphaMin, m_temporalAlphaMax);
     constants.validationOptions = XMFLOAT4(m_validationNormalDotThreshold, m_validationDepthRelativeThreshold, m_validationAlbedoThreshold, m_validationRoughnessThreshold);
     constants.atrousOptions = XMFLOAT4(static_cast<float>(m_atrousPassCount), m_atrousDiffuseStrength, m_atrousSpecularStrength, m_atrousVarianceScale);
-    constants.adaptiveOptions = XMFLOAT4(m_adaptiveSamplingEnabled ? 1.0f : 0.0f, static_cast<float>(m_maxAdaptiveSamplesPerPixel), m_adaptiveVarianceThreshold, m_adaptiveDisocclusionBoost);
+    const bool finalTaaActive = m_qualitySettings.finalTaa &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill;
+    // Internal mode classifies from its explicit moments; external denoisers
+    // classify after the first path sample against immutable HDR TAA history.
+    // Reference/off graphs never sample the 1x1 placeholder histories.
+    const bool commonVarianceHistoryAvailable = ShouldRunInternalDenoiser() || finalTaaActive;
+    constants.adaptiveOptions = XMFLOAT4(m_adaptiveSamplingEnabled && commonVarianceHistoryAvailable ? 1.0f : 0.0f, static_cast<float>(m_maxAdaptiveSamplesPerPixel), m_adaptiveVarianceThreshold, m_adaptiveDisocclusionBoost);
     constants.restirStabilityOptions = XMFLOAT4(m_reservoirReprojection ? 1.0f : 0.0f, m_reservoirValidation ? 1.0f : 0.0f, m_restirGiValidationRay ? 1.0f : 0.0f, static_cast<float>(m_reservoirMaxAge));
     constants.signalDenoiseOptions = XMFLOAT4(m_splitSignalDenoise ? 1.0f : 0.0f, m_historyClampSigma, m_reactiveThreshold, m_specularHistoryScale);
-    constants.denoisePassOptions = XMFLOAT4(0.0f, static_cast<float>(m_atrousPassCount), 0.0f, 0.0f);
-    constants.stabilityOptions = XMFLOAT4(m_temporalStabilityEnabled ? 1.0f : 0.0f, m_cameraMotionAmount, m_currentJitterStrength, temporalHistoryValid ? 1.0f : 0.0f);
-    constants.viewOptions = XMFLOAT4(m_exposure, m_gamma, static_cast<float>(m_toneMapper), 0.0f);
-    constants.materialFocusOptions = XMFLOAT4(static_cast<float>(m_materialFocusMode), static_cast<float>(m_selectedMaterial), 0.0f, 0.0f);
-    memcpy(m_mappedSceneConstants, &constants, sizeof(constants));
+    constants.denoisePassOptions = XMFLOAT4(
+        IsNrdSelected() && m_denoiseBackend == DenoiseBackend::NrdRelax ? 1.0f : 0.0f,
+        static_cast<float>(m_atrousPassCount),
+        finalTaaActive ? 1.0f : 0.0f,
+        finalTaaActive ? m_qualitySettings.sharpenStrength : 0.0f);
+    constants.stabilityOptions = XMFLOAT4(
+        m_temporalStabilityEnabled ? 1.0f : 0.0f,
+        m_cameraMotionAmount,
+        m_currentJitterStrength,
+        taaDenoiserMaturity);
+    // viewOptions.w is the explicit GPU resource contract for SurfaceGuides
+    // and LightingSignals. Never infer writable dimensions from radiance clamp:
+    // Reference Still permits arbitrary unclamped radiance while normally
+    // binding 1x1 placeholders. Benchmark reference captures opt into full AOVs.
+    const bool writeSurfaceSignals =
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill ||
+        m_benchmarkHarness != nullptr;
+    constants.viewOptions = XMFLOAT4(
+        m_exposure,
+        m_gamma,
+        static_cast<float>(m_toneMapper),
+        writeSurfaceSignals ? 1.0f : 0.0f);
+    constants.materialFocusOptions = XMFLOAT4(
+        static_cast<float>(m_materialFocusMode),
+        static_cast<float>(m_selectedMaterial),
+        static_cast<float>(m_samplingSeed & 0xffffu),
+        static_cast<float>(m_samplingSeed >> 16u));
+    const float cameraRayConeSpread = 2.0f * std::tan(XMConvertToRadians(60.0f) * 0.5f) /
+        static_cast<float>((std::max)(m_height, 1u));
+    const bool denoiserRequestedForFrame = m_denoiserEnabled || m_debugViewMode >= 16;
+    const bool denoiserConsumesSplitSignals = denoiserRequestedForFrame &&
+        (ShouldRunInternalDenoiser() || (IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate()));
+    constants.performanceOptions = XMFLOAT4(
+        cameraRayConeSpread,
+        m_activeSecondaryShadingRate,
+        (m_benchmarkHarness && lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind)) ? 1.0f : 0.0f,
+        denoiserConsumesSplitSignals ? 1.0f : 0.0f);
+    m_fuseNrdFinalTaaForFrame = ShouldFuseNrdFinalTaa();
+    constants.postProcessOptions = XMFLOAT4(
+        m_fuseNrdFinalTaaForFrame ? 1.0f : 0.0f,
+        0.0f,
+        0.0f,
+        0.0f);
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    memcpy(frameContext.mappedSceneConstants, &constants, sizeof(constants));
 
+    const XMFLOAT2 framePreviousJitter = m_previousJitter;
+    m_nrdCurrentJitterForFrame = m_currentJitter;
+    m_nrdPreviousJitterForFrame = framePreviousJitter;
     XMStoreFloat4x4(&m_previousViewProjection, viewProjection);
     m_hasPreviousViewProjection = true;
     m_previousJitter = m_currentJitter;
     m_resetDenoiseHistoryRequested = false;
     m_denoiseHistoryValid = true;
 
+    m_frameState.frameNumber = m_frameCounter;
+    m_frameState.width = m_width;
+    m_frameState.height = m_height;
+    m_frameState.changes = m_pendingFrameChanges;
+    m_frameState.cameraCut = rb::HasAny(
+        m_pendingFrameChanges,
+        rb::FrameChangeMask::CameraCut | rb::FrameChangeMask::Projection | rb::FrameChangeMask::Resolution);
+    m_frameState.previousCameraPosition = {
+        framePreviousCameraMotionState.x,
+        framePreviousCameraMotionState.y,
+        framePreviousCameraMotionState.z };
+    m_frameState.currentCameraPosition = { cameraPosition.x, cameraPosition.y, cameraPosition.z };
+    m_frameState.previousYaw = framePreviousCameraMotionState.w;
+    m_frameState.currentYaw = m_camera.GetYawRadians();
+    m_frameState.previousPitch = framePreviousCameraPitch;
+    m_frameState.currentPitch = m_camera.GetPitchRadians();
+    m_frameState.currentJitterPixels = { m_currentJitter.x, m_currentJitter.y };
+    m_frameState.previousJitterPixels = { framePreviousJitter.x, framePreviousJitter.y };
+    m_pendingFrameChanges = rb::FrameChangeMask::None;
+
     if (!m_freezeAccumulation)
     {
         m_accumulatedFrames = (std::min)(m_accumulatedFrames + 1u, static_cast<uint32_t>((std::max)(m_maxAccumulatedFrames, 1)));
-        ++m_frameCounter;
     }
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill)
+    {
+        m_validHistoryDomains &= ~rb::HistoryDomain::Realtime;
+    }
+    else
+    {
+        rb::HistoryDomain producedDomains = rb::HistoryDomain::Surface | rb::HistoryDomain::Lighting;
+        const bool denoiserRequested = m_denoiserEnabled || m_debugViewMode >= 16;
+        if (ShouldRunInternalDenoiser() ||
+            (denoiserRequested && IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate()))
+        {
+            producedDomains |= rb::HistoryDomain::Denoiser;
+        }
+        // Contract/validation views bypass FinalTaaCS before StoreCurrentHistory.
+        if (finalTaaActive && (m_debugViewMode < 41 || m_debugViewMode >= 47))
+        {
+            producedDomains |= rb::HistoryDomain::Taa;
+        }
+        m_validHistoryDomains &= ~rb::HistoryDomain::Realtime;
+        m_validHistoryDomains |= producedDomains;
+    }
+    if (m_accumulatedFrames > 0)
+    {
+        m_validHistoryDomains |= rb::HistoryDomain::ReferenceAccumulation;
+    }
+    m_frameState.progressiveSampleCount = m_accumulatedFrames;
+    m_frameState.validHistoryDomains = m_validHistoryDomains;
 }
 
 void D3D12PathTracingBackend::OnRender()
@@ -4896,28 +6854,317 @@ void D3D12PathTracingBackend::OnRender()
         return;
     }
 
+    const auto uiStart = std::chrono::steady_clock::now();
     BuildUI();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuUiMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - uiStart).count();
+    }
+    const UINT submittedFrameContextIndex = m_frameIndex;
+    const double fenceBeforeRecording = m_benchmarkCpuFenceWaitMs;
+    const auto commandRecordingStart = std::chrono::steady_clock::now();
     PopulateCommandList();
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - commandRecordingStart).count();
+        m_benchmarkCpuCommandRecordingMs = (std::max)(
+            elapsed - (m_benchmarkCpuFenceWaitMs - fenceBeforeRecording), 0.0);
+    }
     ID3D12CommandList* ppCommandLists[] = { m_commandList.Get() };
     m_commandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
 
     const UINT syncInterval = m_vsyncEnabled ? 1 : 0;
     const UINT presentFlags = (!m_vsyncEnabled && m_tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    const auto presentStart = std::chrono::steady_clock::now();
     ThrowIfFailed(m_swapChain->Present(syncInterval, presentFlags));
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuPresentMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - presentStart).count();
+    }
+    const UINT64 submissionSerial = SignalFrameAndAdvance();
+    // FrameState.frameNumber is a submitted-frame sequence, independent of
+    // progressive accumulation. Advance it only after this frame was actually
+    // executed and presented, including while accumulation is frozen.
+    ++m_frameCounter;
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        const double cpuFrameElapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - m_benchmarkCpuFrameStart).count();
+        const double cpuFrameMs = (std::max)(cpuFrameElapsedMs - m_benchmarkCpuFenceWaitMs, 0.0);
+        const bool finalSubmission = m_benchmarkFrameIndex + 1u == m_benchmarkHarness->TotalFrames();
+        StageBenchmarkFrameForSubmission(
+            submittedFrameContextIndex,
+            submissionSerial,
+            cpuFrameMs,
+            m_benchmarkCpuFenceWaitMs);
+        if (m_benchmarkHarness->ShouldCaptureFrame(m_benchmarkFrameIndex))
+        {
+            std::string captureDiagnostics;
+            if (!SaveBenchmarkFrameArtifacts(m_benchmarkFrameIndex, captureDiagnostics))
+            {
+                throw std::runtime_error("Benchmark sequence capture failed: " + captureDiagnostics);
+            }
+        }
+        ++m_benchmarkFrameIndex;
+        if (finalSubmission)
+        {
+            FinalizeBenchmarkRun();
+        }
+    }
+}
+
+void D3D12PathTracingBackend::StageBenchmarkFrameForSubmission(
+    UINT frameContextIndex,
+    UINT64 submissionSerial,
+    double cpuFrameMs,
+    double cpuFenceWaitMs)
+{
+    const auto aggregationStart = std::chrono::steady_clock::now();
+    if (!m_benchmarkHarness || m_benchmarkFinished || frameContextIndex >= FrameCount ||
+        m_benchmarkFrameIndex >= m_benchmarkHarness->TotalFrames())
+    {
+        throw std::runtime_error("Benchmark submission snapshot is outside the active run.");
+    }
+
+    FrameContext& frameContext = m_frameContexts[frameContextIndex];
+    if (frameContext.benchmarkMetricsPending || frameContext.submissionSerial != submissionSerial)
+    {
+        throw std::runtime_error("Benchmark frame context was reused before its metrics completed.");
+    }
+
+    const double primaryRays = static_cast<double>(m_width) * static_cast<double>(m_height) *
+        static_cast<double>((std::max)(m_giSamplesPerFrame, 1));
+    const bool targetAdapter = m_adapterDescription.find(L"RTX 4070") != std::wstring::npos;
+    const bool targetScene = m_scenePath.find(L"BistroExterior") != std::wstring::npos ||
+        m_scenePath.find(L"BistroInterior") != std::wstring::npos;
+    const bool interactiveProfile = m_qualitySettings.qualityProfile == rb::QualityProfile::InteractiveGame;
+    const bool beautyView = m_debugViewMode == 0;
+    const bool finalTaaActive = m_qualitySettings.finalTaa &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill && m_finalTaaPipeline;
+    const bool requestedNrdReblur = m_denoiseBackend == DenoiseBackend::NrdReblur;
+    const bool activeNrdReblur = requestedNrdReblur && m_denoiserEnabled && m_nrdBackendRuntime.CanEvaluate();
+    const bool requestedRtxdi = m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi &&
+        m_mode == PathTracingMode::ReSTIRCombined;
+    // The target benchmark mode requests both DI and GI. Keep the combined
+    // gate false until RTXDI ReSTIR PT/GI is also evaluation-ready; DI-only
+    // integration must not be misreported as the completed combined backend.
+    const bool activeRtxdi = requestedRtxdi && m_rtxdiAvailable &&
+        m_rtxdiBackendRuntime.Status().giEvaluationReady;
+    const rb::RayBudgetSettings& configuredBudget = m_qualitySettings.rayBudget;
+    frameContext.benchmarkFrameIndex = m_benchmarkFrameIndex;
+    frameContext.benchmarkMetrics =
+    {
+        { "cpu_frame_ms", cpuFrameMs },
+        { "cpu_fence_wait_ms", cpuFenceWaitMs },
+        { "cpu_update_ms", m_benchmarkCpuUpdateMs },
+        { "cpu_mcp_ms", m_benchmarkCpuMcpMs },
+        { "cpu_ui_ms", m_benchmarkCpuUiMs },
+        { "cpu_command_recording_ms", m_benchmarkCpuCommandRecordingMs },
+        { "cpu_present_ms", m_benchmarkCpuPresentMs },
+        { "cpu_nrd_recording_ms", m_benchmarkCpuNrdRecordingMs },
+        { "cpu_benchmark_aggregate_ms", 0.0 },
+        { "gpu_pipeline_ms", -1.0 },
+        { "gpu_path_trace_ms", -1.0 },
+        { "gpu_restir_ms", -1.0 },
+        { "gpu_restir_candidate_ms", -1.0 },
+        { "gpu_restir_temporal_ms", -1.0 },
+        { "gpu_restir_spatial_ms", -1.0 },
+        { "gpu_restir_shade_ms", -1.0 },
+        { "gpu_restir_publish_ms", -1.0 },
+        { "gpu_denoise_ms", -1.0 },
+        { "gpu_denoise_prepare_ms", -1.0 },
+        { "gpu_denoise_core_ms", -1.0 },
+        { "gpu_denoise_composite_ms", -1.0 },
+        { "gpu_final_taa_ms", -1.0 },
+        { "gpu_quality_counters_ms", -1.0 },
+        { "gpu_history_publish_ms", -1.0 },
+        { "gpu_copy_ms", -1.0 },
+        { "gpu_ui_ms", -1.0 },
+        { "gpu_timing_valid", 0.0 },
+        { "submission_serial", static_cast<double>(submissionSerial) },
+        { "gpu_timing_serial", -1.0 },
+        { "frame_context_index", static_cast<double>(frameContextIndex) },
+        { "primary_rays_estimated", primaryRays },
+        { "path_ray_budget_estimated", primaryRays * static_cast<double>((std::max)(m_maxPathBounces, 1)) },
+        { "samples_per_pixel", static_cast<double>(m_giSamplesPerFrame) },
+        { "max_bounces", static_cast<double>(m_maxPathBounces) },
+        { "active_secondary_rate", static_cast<double>(m_activeSecondaryShadingRate) },
+        { "secondary_half_active", m_activeSecondaryShadingRate < 0.75f ? 1.0 : 0.0 },
+        { "secondary_ray_budget_estimated",
+            primaryRays * static_cast<double>((std::max)(m_maxPathBounces - 1, 0)) *
+                static_cast<double>(m_activeSecondaryShadingRate) },
+        { "diagnostic_counters_enabled",
+            lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind) ? 1.0 : 0.0 },
+        { "camera_motion", static_cast<double>(m_cameraMotionAmount) },
+        { "history_valid", m_denoiseHistoryValid && !m_resetDenoiseHistoryRequested ? 1.0 : 0.0 },
+        { "accumulated_samples", static_cast<double>(m_accumulatedFrames) },
+        { "frame_history_mib", static_cast<double>(m_frameHistoryResourceBytes) / (1024.0 * 1024.0) },
+        { "render_width", static_cast<double>(m_renderWidth) },
+        { "render_height", static_cast<double>(m_renderHeight) },
+        { "target_adapter_rtx_4070", targetAdapter ? 1.0 : 0.0 },
+        { "target_scene_bistro", targetScene ? 1.0 : 0.0 },
+        { "quality_profile_interactive", interactiveProfile ? 1.0 : 0.0 },
+        { "beauty_view", beautyView ? 1.0 : 0.0 },
+        { "final_taa_active", finalTaaActive ? 1.0 : 0.0 },
+        { "requested_denoiser_nrd_reblur", requestedNrdReblur ? 1.0 : 0.0 },
+        { "active_denoiser_nrd_reblur", activeNrdReblur ? 1.0 : 0.0 },
+        { "requested_restir_rtxdi_combined", requestedRtxdi ? 1.0 : 0.0 },
+        { "active_restir_rtxdi_combined", activeRtxdi ? 1.0 : 0.0 },
+        { "budget_moving_spp", static_cast<double>(configuredBudget.movingSpp) },
+        { "budget_moving_bounces", static_cast<double>(configuredBudget.movingBounces) },
+        { "budget_static_base_spp", static_cast<double>(configuredBudget.staticBaseSpp) },
+        { "budget_static_max_spp", static_cast<double>(configuredBudget.staticMaxSpp) },
+        { "budget_static_bounces", static_cast<double>(configuredBudget.staticBounces) },
+        { "budget_settle_frames", static_cast<double>(configuredBudget.settleFrames) },
+        { "budget_target_gpu_ms", configuredBudget.targetGpuMs },
+        { "surface_history_tested_pixels", 0.0 },
+        { "surface_history_accepted_pixels", 0.0 },
+        { "surface_history_reject_oob_pixels", 0.0 },
+        { "surface_history_reject_depth_pixels", 0.0 },
+        { "surface_history_reject_normal_pixels", 0.0 },
+        { "surface_history_reject_roughness_pixels", 0.0 },
+        { "surface_history_reject_identity_pixels", 0.0 },
+        { "surface_history_dilated_pixels", 0.0 },
+        { "taa_history_tested_pixels", 0.0 },
+        { "taa_history_accepted_pixels", 0.0 },
+        { "disoccluded_pixels", 0.0 },
+        { "contribution_input_energy", 0.0 },
+        { "contribution_output_energy", 0.0 },
+        { "contribution_clamped_energy", 0.0 },
+        { "contribution_clamped_samples", 0.0 },
+        { "non_finite_pixels", 0.0 },
+    };
+    frameContext.benchmarkMetrics["cpu_benchmark_aggregate_ms"] =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - aggregationStart).count();
+    frameContext.benchmarkMetricsPending = true;
+}
+
+void D3D12PathTracingBackend::CompleteBenchmarkFrame(FrameContext& frameContext, const GpuTimingSample& timing)
+{
+    if (!frameContext.benchmarkMetricsPending)
+    {
+        return;
+    }
+
+    lookdevpt::benchmark::MetricValues metrics = std::move(frameContext.benchmarkMetrics);
+    metrics["gpu_pipeline_ms"] = timing.pipelineMs;
+    metrics["gpu_path_trace_ms"] = timing.pathTraceMs;
+    metrics["gpu_restir_ms"] = timing.restirMs;
+    metrics["gpu_restir_candidate_ms"] = timing.restirCandidateMs;
+    metrics["gpu_restir_temporal_ms"] = timing.restirTemporalMs;
+    metrics["gpu_restir_spatial_ms"] = timing.restirSpatialMs;
+    metrics["gpu_restir_shade_ms"] = timing.restirShadeMs;
+    metrics["gpu_restir_publish_ms"] = timing.restirPublishMs;
+    metrics["gpu_denoise_ms"] = timing.denoiseMs;
+    metrics["gpu_denoise_prepare_ms"] = timing.denoisePrepareMs;
+    metrics["gpu_denoise_core_ms"] = timing.denoiseCoreMs;
+    metrics["gpu_denoise_composite_ms"] = timing.denoiseCompositeMs;
+    metrics["gpu_final_taa_ms"] = timing.finalTaaMs;
+    metrics["gpu_quality_counters_ms"] = timing.qualityCountersMs;
+    metrics["gpu_history_publish_ms"] = timing.historyPublishMs;
+    metrics["gpu_copy_ms"] = timing.copyMs;
+    metrics["gpu_ui_ms"] = timing.uiMs;
+    metrics["gpu_timing_valid"] = timing.valid ? 1.0 : 0.0;
+    metrics["gpu_timing_serial"] = timing.valid ? static_cast<double>(frameContext.submissionSerial) : -1.0;
+
+    const uint32_t benchmarkFrameIndex = frameContext.benchmarkFrameIndex;
+    frameContext.benchmarkMetrics.clear();
+    frameContext.benchmarkMetricsPending = false;
+    if (m_completedBenchmarkMetrics.contains(benchmarkFrameIndex))
+    {
+        throw std::runtime_error("Benchmark frame metrics completed more than once.");
+    }
+    m_completedBenchmarkMetrics.emplace(benchmarkFrameIndex, std::move(metrics));
+    DrainCompletedBenchmarkMetrics();
+}
+
+void D3D12PathTracingBackend::DrainCompletedBenchmarkMetrics()
+{
+    if (!m_benchmarkHarness)
+    {
+        return;
+    }
+
+    for (;;)
+    {
+        auto completed = m_completedBenchmarkMetrics.find(m_benchmarkRecordedFrameCount);
+        if (completed == m_completedBenchmarkMetrics.end())
+        {
+            break;
+        }
+        if (!m_benchmarkHarness->RecordFrameMetrics(completed->first, completed->second, m_benchmarkDiagnostics))
+        {
+            throw std::runtime_error(m_benchmarkDiagnostics);
+        }
+        m_completedBenchmarkMetrics.erase(completed);
+        ++m_benchmarkRecordedFrameCount;
+    }
+}
+
+void D3D12PathTracingBackend::FinalizeBenchmarkRun()
+{
+    if (!m_benchmarkHarness || m_benchmarkFinished)
+    {
+        return;
+    }
+
+    // Wait for every submitted context, then drain completed snapshots by
+    // benchmark frame index so the harness always receives strict ordering.
     WaitForPreviousFrame();
+    DrainCompletedBenchmarkMetrics();
+    if (m_benchmarkFrameIndex != m_benchmarkHarness->TotalFrames() ||
+        m_benchmarkRecordedFrameCount != m_benchmarkHarness->TotalFrames() ||
+        !m_completedBenchmarkMetrics.empty())
+    {
+        throw std::runtime_error("Benchmark finalization did not receive every submitted frame metric.");
+    }
+
+    std::string artifactDiagnostics;
+    if (!SaveBenchmarkArtifacts(artifactDiagnostics))
+    {
+        const std::string failure = "Benchmark artifact capture failed: " + artifactDiagnostics;
+        LogDiagnostic(failure);
+        throw std::runtime_error(failure);
+    }
+    if (!m_benchmarkHarness->WriteOutputs(m_benchmarkDiagnostics))
+    {
+        throw std::runtime_error(m_benchmarkDiagnostics);
+    }
+    m_benchmarkFinished = true;
+    LogDiagnostic(m_benchmarkDiagnostics);
+    PostQuitMessage(0);
 }
 
 void D3D12PathTracingBackend::PopulateCommandList()
 {
-    ThrowIfFailed(m_commandAllocator->Reset());
-    ThrowIfFailed(m_commandList->Reset(m_commandAllocator.Get(), nullptr));
+    WaitForFrameContext(m_frameIndex);
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    ThrowIfFailed(frameContext.commandAllocator->Reset());
+    ThrowIfFailed(m_commandList->Reset(frameContext.commandAllocator.Get(), nullptr));
 
     ID3D12DescriptorHeap* descriptorHeaps[] = { m_descriptorHeap.Get() };
     m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+    BeginGpuTimingFrame();
     DispatchRays();
+    WriteGpuTimestamp(GpuTimestampAfterPathTrace);
     RunRestirReusePass();
     RunDenoisePass();
+    RunFinalTaaPass();
+    WriteGpuTimestamp(GpuTimestampAfterFinalTaa);
+    if (!m_benchmarkHarness ||
+        lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind))
+    {
+        RunQualityCounterPass();
+    }
+    WriteGpuTimestamp(GpuTimestampAfterQualityCounters);
+    SealSurfaceGuideFrame();
+    WriteGpuTimestamp(GpuTimestampAfterHistoryPublish);
     CopyOutputToBackBuffer();
+    WriteGpuTimestamp(GpuTimestampAfterCopy);
 
     CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), m_frameIndex, m_rtvDescriptorSize);
     auto toRenderTarget = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -4930,15 +7177,17 @@ void D3D12PathTracingBackend::PopulateCommandList()
 
     auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     m_commandList->ResourceBarrier(1, &toPresent);
+    WriteGpuTimestamp(GpuTimestampFrameEnd);
+    ResolveGpuTimingQueries();
     ThrowIfFailed(m_commandList->Close());
 }
 
 void D3D12PathTracingBackend::DispatchRays()
 {
     m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
-    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, GpuDescriptor(DescriptorOutputUav));
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
     m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
-    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
     m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
     m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
     m_commandList->SetPipelineState1(m_stateObject.Get());
@@ -4956,91 +7205,159 @@ void D3D12PathTracingBackend::DispatchRays()
     dispatchDesc.Height = m_height;
     dispatchDesc.Depth = 1;
     m_commandList->DispatchRays(&dispatchDesc);
+    const UINT currentGuideParity = CurrentSurfaceGuideParity();
     D3D12_RESOURCE_BARRIER uavBarriers[] =
     {
         CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_accumulationOutput.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoiseAov0.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoiseAov1.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoiseAov2.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(0u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(1u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(2u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideIdentityResource(currentGuideParity)),
         CD3DX12_RESOURCE_BARRIER::UAV(m_signalCurrentRadiance.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_signalDirect.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_signalIndirect.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_signalResidual.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_restirReservoirCurrent.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_restirDiReservoirCurrent.Get())
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdDiffuseConfidence.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdSpecularConfidence.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_postDenoiseHdr.Get())
     };
     m_commandList->ResourceBarrier(_countof(uavBarriers), uavBarriers);
 }
 
 void D3D12PathTracingBackend::RunRestirReusePass()
 {
-    if (!UsesRestirReuse(m_mode) || !m_restirReusePipeline)
+    if (m_pendingGpuResourceRefresh == PendingGpuResourceRefresh::FullScene ||
+        !m_rtxdiAvailable || m_qualitySettings.restirBackend != rb::RestirBackend::Rtxdi ||
+        !UsesRestirDI(m_mode) || m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill ||
+        !m_rtxdiDiCandidatePipeline || !m_rtxdiDiSpatialPipeline)
     {
+        WriteGpuTimestamp(GpuTimestampAfterRestirCandidate);
+        WriteGpuTimestamp(GpuTimestampAfterRestirTemporal);
+        WriteGpuTimestamp(GpuTimestampAfterRestirSpatial);
+        WriteGpuTimestamp(GpuTimestampAfterRestirShade);
+        WriteGpuTimestamp(GpuTimestampAfterRestirPublish);
         return;
     }
 
     m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
-    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, GpuDescriptor(DescriptorOutputUav));
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
     m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
-    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
     m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
     m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
-    m_commandList->SetPipelineState(m_restirReusePipeline.Get());
-    m_commandList->Dispatch((m_width + 7) / 8, (m_height + 7) / 8, 1);
+    const UINT dispatchX = (m_width + 7) / 8;
+    const UINT dispatchY = (m_height + 7) / 8;
 
-    auto restirSpatialBarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_restirReservoirSpatial.Get());
-    m_commandList->ResourceBarrier(1, &restirSpatialBarrier);
-    D3D12_RESOURCE_BARRIER toCopy[] =
+    // Pass A fuses candidate generation and temporal reuse. Local candidates
+    // never touch memory; the immutable previous history A is read and the
+    // combined reservoir is written once to scratch B.
+    m_commandList->SetPipelineState(m_rtxdiDiCandidatePipeline.Get());
+    m_commandList->Dispatch(dispatchX, dispatchY, 1);
+    auto passABarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_restirReservoirSpatial.Get());
+    m_commandList->ResourceBarrier(1, &passABarrier);
+    WriteGpuTimestamp(GpuTimestampAfterRestirCandidate);
+    // Candidate and temporal retain their public metrics. Temporal is zero-ish
+    // because both stages are now one dispatch measured as Pass A.
+    WriteGpuTimestamp(GpuTimestampAfterRestirTemporal);
+
+    // Pass B reads only immutable scratch B, adaptively combines four stable
+    // or eight young/disoccluded neighbors, performs exact visibility/shading,
+    // and publishes next history directly to A.
+    m_commandList->SetPipelineState(m_rtxdiDiSpatialPipeline.Get());
+    m_commandList->Dispatch(dispatchX, dispatchY, 1);
+    const bool denoiserRequested = m_denoiserEnabled || m_debugViewMode >= 16;
+    const bool signalOnly = denoiserRequested &&
+        (ShouldRunInternalDenoiser() || (IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate()));
+    if (signalOnly)
     {
-        CD3DX12_RESOURCE_BARRIER::Transition(m_restirReservoirSpatial.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_restirReservoirHistory.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
-    };
-    m_commandList->ResourceBarrier(_countof(toCopy), toCopy);
-    m_commandList->CopyBufferRegion(m_restirReservoirHistory.Get(), 0, m_restirReservoirSpatial.Get(), 0, m_restirReservoirBufferSize);
-
-    D3D12_RESOURCE_BARRIER afterCopy[] =
-    {
-        CD3DX12_RESOURCE_BARRIER::Transition(m_restirReservoirSpatial.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_restirReservoirHistory.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-    };
-    m_commandList->ResourceBarrier(_countof(afterCopy), afterCopy);
-
-    if (m_mode == PathTracingMode::ReSTIRCombined && m_restirDiReusePipeline)
-    {
-        m_commandList->SetPipelineState(m_restirDiReusePipeline.Get());
-        m_commandList->Dispatch((m_width + 7) / 8, (m_height + 7) / 8, 1);
-
-        auto restirDiSpatialBarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_restirDiReservoirSpatial.Get());
-        m_commandList->ResourceBarrier(1, &restirDiSpatialBarrier);
-        D3D12_RESOURCE_BARRIER diToCopy[] =
+        D3D12_RESOURCE_BARRIER shadeBarriers[] =
         {
-            CD3DX12_RESOURCE_BARRIER::Transition(m_restirDiReservoirSpatial.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            CD3DX12_RESOURCE_BARRIER::Transition(m_restirDiReservoirHistory.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
+            CD3DX12_RESOURCE_BARRIER::UAV(m_restirReservoirCurrent.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_signalDirect.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_signalIndirect.Get())
         };
-        m_commandList->ResourceBarrier(_countof(diToCopy), diToCopy);
-        m_commandList->CopyBufferRegion(m_restirDiReservoirHistory.Get(), 0, m_restirDiReservoirSpatial.Get(), 0, m_restirReservoirBufferSize);
-
-        D3D12_RESOURCE_BARRIER diAfterCopy[] =
-        {
-            CD3DX12_RESOURCE_BARRIER::Transition(m_restirDiReservoirSpatial.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            CD3DX12_RESOURCE_BARRIER::Transition(m_restirDiReservoirHistory.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-        };
-        m_commandList->ResourceBarrier(_countof(diAfterCopy), diAfterCopy);
+        m_commandList->ResourceBarrier(_countof(shadeBarriers), shadeBarriers);
     }
+    else
+    {
+        D3D12_RESOURCE_BARRIER shadeBarriers[] =
+        {
+            CD3DX12_RESOURCE_BARRIER::UAV(m_restirReservoirCurrent.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_accumulationOutput.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_signalDirect.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_signalIndirect.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_postDenoiseHdr.Get())
+        };
+        m_commandList->ResourceBarrier(_countof(shadeBarriers), shadeBarriers);
+    }
+    WriteGpuTimestamp(GpuTimestampAfterRestirSpatial);
+    // Spatial and shade retain their public metrics. Shade is zero-ish because
+    // both stages are now one dispatch measured as Pass B.
+    WriteGpuTimestamp(GpuTimestampAfterRestirShade);
+    // History publication is the Pass-B UAV write itself; no copy/transition.
+    WriteGpuTimestamp(GpuTimestampAfterRestirPublish);
 }
 
 void D3D12PathTracingBackend::RunDenoisePass()
 {
+    const auto writeInactiveDenoiseTimestamps = [this]()
+    {
+        WriteGpuTimestamp(GpuTimestampAfterDenoisePrepare);
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseCore);
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+    };
+    // Reference Still is defined as unclamped Baseline MIS accumulation. Its
+    // denoiser resources are descriptor-valid 1x1 placeholders even if a user
+    // subsequently selects a denoiser through UI/MCP, so the execution guard
+    // is mandatory for both correctness and GPU memory safety.
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill)
+    {
+        writeInactiveDenoiseTimestamps();
+        return;
+    }
+
+    if (m_pendingGpuResourceRefresh == PendingGpuResourceRefresh::FullScene)
+    {
+        // UI selection changes after constants are written. RayGen's HDR
+        // passthrough is valid for this transition frame; backend dispatches
+        // resume after OnUpdate rebuilds matching resources and constants.
+        writeInactiveDenoiseTimestamps();
+        return;
+    }
+
+    // UI is built after this frame's constants. If the user disables NRD in
+    // that window, finish the already-declared fused frame instead of feeding
+    // stale NRD outputs to FinalTaaCS; the toggle takes effect next submission.
+    const bool denoiserRequested = m_fuseNrdFinalTaaForFrame ||
+        m_denoiserEnabled || m_debugViewMode >= 16;
+    if (denoiserRequested && IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate() && m_nrdPreparePipeline && m_nrdCompositePipeline)
+    {
+        if (RunNrdDenoisePass())
+        {
+            return;
+        }
+        // Evaluate can demote NRD to unavailable. Its radiance resources were
+        // allocated for NRD, not for the internal history layout, so never
+        // reinterpret partially written NRD data in this frame. RayGen already
+        // provided an unfiltered HDR fallback; rebuild the backend-specific
+        // graph on the next update before enabling the internal fallback.
+        RequestGpuResourceRefresh(PendingGpuResourceRefresh::FullScene);
+        LogDiagnostic("NRD evaluation failed; queued internal fallback resource rebuild.");
+        return;
+    }
+
     if (!m_denoiseTemporalPipeline || !m_denoiseCompositePipeline || !ShouldRunInternalDenoiser())
     {
+        writeInactiveDenoiseTimestamps();
         return;
     }
 
     m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
-    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, GpuDescriptor(DescriptorOutputUav));
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
     m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
-    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
     m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
     m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
 
@@ -5053,9 +7370,18 @@ void D3D12PathTracingBackend::RunDenoisePass()
         CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryRadiance.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryMoments.Get()),
         CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryLength.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePing.Get())
+        CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryMomentsB.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryLengthB.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePing.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdDiffRadianceHitDistance.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdSpecRadianceHitDistance.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdDiffDenoised.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdSpecDenoised.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdDiffuseConfidence.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_nrdSpecularConfidence.Get())
     };
     m_commandList->ResourceBarrier(_countof(temporalBarriers), temporalBarriers);
+    WriteGpuTimestamp(GpuTimestampAfterDenoisePrepare);
 
     const UINT atrousPasses = (std::min)(static_cast<UINT>((std::max)(m_atrousPassCount, 0)), DenoiseAtrousPipelineCount);
     for (UINT pass = 0; pass < atrousPasses; ++pass)
@@ -5068,24 +7394,247 @@ void D3D12PathTracingBackend::RunDenoisePass()
         m_commandList->Dispatch(dispatchX, dispatchY, 1);
         D3D12_RESOURCE_BARRIER atrousBarriers[] =
         {
+            CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryRadiance.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(m_reconstructionHistoryRadianceB.Get()),
             CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePing.Get()),
             CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePong.Get())
         };
         m_commandList->ResourceBarrier(_countof(atrousBarriers), atrousBarriers);
     }
+    WriteGpuTimestamp(GpuTimestampAfterDenoiseCore);
 
     m_commandList->SetPipelineState(m_denoiseCompositePipeline.Get());
     m_commandList->Dispatch(dispatchX, dispatchY, 1);
     D3D12_RESOURCE_BARRIER barriers[] =
     {
         CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_previousDenoiseAov0.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_previousDenoiseAov1.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_previousDenoiseAov2.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePing.Get()),
-        CD3DX12_RESOURCE_BARRIER::UAV(m_denoisePong.Get())
+        CD3DX12_RESOURCE_BARRIER::UAV(m_postDenoiseHdr.Get())
     };
     m_commandList->ResourceBarrier(_countof(barriers), barriers);
+    WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+}
+
+bool D3D12PathTracingBackend::ShouldFuseNrdFinalTaa() const
+{
+    // Keep diagnostic runs on the explicit composite resource so validation
+    // observes the same intermediate that it reports. The fused path is the
+    // ordinary full-resolution NRD beauty graph only.
+    const bool qualityDiagnosticsEnabled = m_benchmarkHarness &&
+        lookdevpt::benchmark::IncludesQuality(m_benchmarkOptions.benchmarkKind);
+    return m_pendingGpuResourceRefresh != PendingGpuResourceRefresh::FullScene &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        m_qualitySettings.finalTaa && m_denoiserEnabled && m_debugViewMode == 0 &&
+        IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate() &&
+        m_nrdPreparePipeline && m_finalTaaPipeline && !qualityDiagnosticsEnabled;
+}
+
+bool D3D12PathTracingBackend::RunNrdDenoisePass()
+{
+    if (!m_nrdPreparePipeline || !m_nrdCompositePipeline)
+    {
+        WriteGpuTimestamp(GpuTimestampAfterDenoisePrepare);
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseCore);
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+        return false;
+    }
+
+    ID3D12DescriptorHeap* descriptorHeaps[] = { m_descriptorHeap.Get() };
+    m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+    m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
+    m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
+    m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
+
+    const UINT dispatchX = (m_width + 7) / 8;
+    const UINT dispatchY = (m_height + 7) / 8;
+    m_commandList->SetPipelineState(m_nrdPreparePipeline.Get());
+    m_commandList->Dispatch(dispatchX, dispatchY, 1);
+    // NrdBackend transitions every prepared external input from UAV to SRV
+    // before its first use. That transition already provides the required UAV
+    // ordering, so a full redundant barrier set here only serializes the graph.
+    WriteGpuTimestamp(GpuTimestampAfterDenoisePrepare);
+
+    NrdEvaluationDesc nrdDesc{};
+    nrdDesc.commandList = m_commandList.Get();
+    nrdDesc.resourceWidth = m_renderWidth;
+    nrdDesc.resourceHeight = m_renderHeight;
+    nrdDesc.frameIndex = m_frameCounter;
+    nrdDesc.frameContextIndex = m_frameIndex;
+    nrdDesc.denoisingRange = m_rayTMax;
+    nrdDesc.cameraJitter = m_nrdCurrentJitterForFrame;
+    nrdDesc.previousCameraJitter = m_nrdPreviousJitterForFrame;
+    nrdDesc.viewToClip = m_nrdViewToClip;
+    nrdDesc.viewToClipPrev = m_nrdViewToClipPrev;
+    nrdDesc.worldToView = m_nrdWorldToView;
+    nrdDesc.worldToViewPrev = m_nrdWorldToViewPrev;
+    nrdDesc.motion.resource = m_nrdMotion.Get();
+    nrdDesc.normalRoughness.resource = m_nrdNormalRoughness.Get();
+    nrdDesc.viewZ.resource = m_nrdViewZ.Get();
+    nrdDesc.diffuseRadianceHitDistance.resource = m_nrdDiffRadianceHitDistance.Get();
+    nrdDesc.specularRadianceHitDistance.resource = m_nrdSpecRadianceHitDistance.Get();
+    nrdDesc.diffuseHistoryConfidence.resource = m_nrdDiffuseConfidence.Get();
+    nrdDesc.specularHistoryConfidence.resource = m_nrdSpecularConfidence.Get();
+    nrdDesc.diffuseOutput.resource = m_nrdDiffDenoised.Get();
+    nrdDesc.specularOutput.resource = m_nrdSpecDenoised.Get();
+
+    const auto nrdRecordingStart = std::chrono::steady_clock::now();
+    const bool evaluated = m_nrdBackendRuntime.Evaluate(nrdDesc);
+    if (m_benchmarkHarness && !m_benchmarkFinished)
+    {
+        m_benchmarkCpuNrdRecordingMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - nrdRecordingStart).count();
+    }
+    WriteGpuTimestamp(GpuTimestampAfterDenoiseCore);
+    m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+    if (!evaluated)
+    {
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+        return false;
+    }
+
+    if (m_fuseNrdFinalTaaForFrame)
+    {
+        // FinalTaaCS consumes the NRD lobe outputs and reconstructs current HDR
+        // directly. The NRD bridge has already returned every external output
+        // to UAV state with the required ordering, so no intermediate UAV or
+        // full-screen composite dispatch is needed here.
+        WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+        return true;
+    }
+
+    m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
+    m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
+    m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
+    m_commandList->SetPipelineState(m_nrdCompositePipeline.Get());
+    m_commandList->Dispatch(dispatchX, dispatchY, 1);
+
+    D3D12_RESOURCE_BARRIER compositeBarriers[] =
+    {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_postDenoiseHdr.Get())
+    };
+    m_commandList->ResourceBarrier(_countof(compositeBarriers), compositeBarriers);
+    WriteGpuTimestamp(GpuTimestampAfterDenoiseComposite);
+    return true;
+}
+
+void D3D12PathTracingBackend::RunFinalTaaPass()
+{
+    if (m_pendingGpuResourceRefresh == PendingGpuResourceRefresh::FullScene ||
+        !m_finalTaaPipeline || !m_qualitySettings.finalTaa ||
+        m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill)
+    {
+        return;
+    }
+
+    ID3D12DescriptorHeap* descriptorHeaps[] = { m_descriptorHeap.Get() };
+    m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+    m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
+    m_commandList->SetComputeRootShaderResourceView(RootAccelerationStructure, m_topLevelAs.result->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootConstantBufferView(RootSceneConstants, m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
+    m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
+    m_commandList->SetPipelineState(m_finalTaaPipeline.Get());
+    m_commandList->Dispatch((m_width + 7) / 8, (m_height + 7) / 8, 1);
+
+    ID3D12Resource* currentTaaHistory = (m_frameCounter & 1u) == 0u
+        ? m_taaHistoryB.Get()
+        : m_taaHistoryA.Get();
+    D3D12_RESOURCE_BARRIER barriers[] =
+    {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(currentTaaHistory),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_finalResolvedHdr.Get()),
+    };
+    m_commandList->ResourceBarrier(_countof(barriers), barriers);
+}
+
+void D3D12PathTracingBackend::RunQualityCounterPass()
+{
+    if (!m_benchmarkHarness || !m_qualityCounterPipeline || !m_qualityCounterBuffer ||
+        !m_qualityContribution || !m_frameContexts[m_frameIndex].qualityCounterReadback)
+    {
+        return;
+    }
+
+    // The validation pass consumes the immutable previous guides after final
+    // TAA so finite checks cover the final HDR result. Fixed A/B descriptors
+    // keep previous guides immutable without an end-of-frame copy.
+    const UINT currentGuideParity = CurrentSurfaceGuideParity();
+    D3D12_RESOURCE_BARRIER inputBarriers[] =
+    {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_qualityContribution.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_PathtracingOutput.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(0u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(1u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(SurfaceGuideAovResource(2u, currentGuideParity)),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_postDenoiseHdr.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_finalResolvedHdr.Get()),
+    };
+    m_commandList->ResourceBarrier(_countof(inputBarriers), inputBarriers);
+
+    ID3D12DescriptorHeap* descriptorHeaps[] = { m_descriptorHeap.Get() };
+    m_commandList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+    m_commandList->SetComputeRootSignature(m_globalRootSignature.Get());
+    m_commandList->SetComputeRootDescriptorTable(RootOutputTable, CurrentOutputTableGpuDescriptor());
+    m_commandList->SetComputeRootDescriptorTable(RootSceneBuffers, GpuDescriptor(DescriptorVertexBuffer));
+    m_commandList->SetComputeRootDescriptorTable(RootTextureTable, GpuDescriptor(DescriptorTextureBase));
+    m_commandList->SetComputeRootConstantBufferView(
+        RootSceneConstants,
+        m_frameContexts[m_frameIndex].sceneConstantBuffer->GetGPUVirtualAddress());
+    m_commandList->SetPipelineState(m_qualityCounterPipeline.Get());
+    m_commandList->Dispatch(m_qualityCounterTileCountX, m_qualityCounterTileCountY, 1u);
+
+    auto counterBarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_qualityCounterBuffer.Get());
+    m_commandList->ResourceBarrier(1, &counterBarrier);
+    auto toCopy = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_qualityCounterBuffer.Get(),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE);
+    m_commandList->ResourceBarrier(1, &toCopy);
+    m_commandList->CopyBufferRegion(
+        m_frameContexts[m_frameIndex].qualityCounterReadback.Get(),
+        0,
+        m_qualityCounterBuffer.Get(),
+        0,
+        m_qualityCounterBufferSize);
+    auto backToUav = CD3DX12_RESOURCE_BARRIER::Transition(
+        m_qualityCounterBuffer.Get(),
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_commandList->ResourceBarrier(1, &backToUav);
+    m_frameContexts[m_frameIndex].qualityCountersPending = true;
+}
+
+void D3D12PathTracingBackend::SealSurfaceGuideFrame()
+{
+    const UINT previousGuideParity = CurrentSurfaceGuideParity() ^ 1u;
+    ID3D12Resource* previousAov0 = SurfaceGuideAovResource(0u, previousGuideParity);
+    ID3D12Resource* previousAov1 = SurfaceGuideAovResource(1u, previousGuideParity);
+    ID3D12Resource* previousAov2 = SurfaceGuideAovResource(2u, previousGuideParity);
+    ID3D12Resource* previousIdentity = SurfaceGuideIdentityResource(previousGuideParity);
+    if (!previousAov0 || !previousAov1 || !previousAov2 || !previousIdentity)
+    {
+        return;
+    }
+
+    // These resources were read as immutable previous guides this frame and
+    // become the writable current set on the next frame. One UAV ordering
+    // point replaces four copies and sixteen state transitions.
+    D3D12_RESOURCE_BARRIER reuseBarriers[] =
+    {
+        CD3DX12_RESOURCE_BARRIER::UAV(previousAov0),
+        CD3DX12_RESOURCE_BARRIER::UAV(previousAov1),
+        CD3DX12_RESOURCE_BARRIER::UAV(previousAov2),
+        CD3DX12_RESOURCE_BARRIER::UAV(previousIdentity),
+    };
+    m_commandList->ResourceBarrier(_countof(reuseBarriers), reuseBarriers);
 }
 
 void D3D12PathTracingBackend::CopyOutputToBackBuffer()
@@ -5099,6 +7648,188 @@ void D3D12PathTracingBackend::CopyOutputToBackBuffer()
     m_commandList->CopyResource(m_renderTargets[m_frameIndex].Get(), m_PathtracingOutput.Get());
     auto outputBackToUav = CD3DX12_RESOURCE_BARRIER::Transition(m_PathtracingOutput.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     m_commandList->ResourceBarrier(1, &outputBackToUav);
+}
+
+void D3D12PathTracingBackend::BeginGpuTimingFrame()
+{
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    if (!m_gpuTimingSupported || !m_gpuTimestampQueryHeap || !frameContext.gpuTimestampReadback || !m_commandList)
+    {
+        return;
+    }
+
+    frameContext.gpuTimingPending = false;
+    WriteGpuTimestamp(GpuTimestampFrameBegin);
+}
+
+void D3D12PathTracingBackend::WriteGpuTimestamp(GpuTimestamp timestamp)
+{
+    if (!m_gpuTimingSupported || !m_gpuTimestampQueryHeap || !m_commandList)
+    {
+        return;
+    }
+
+    const UINT queryIndex = m_frameIndex * GpuTimestampCount + static_cast<UINT>(timestamp);
+    m_commandList->EndQuery(m_gpuTimestampQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryIndex);
+}
+
+void D3D12PathTracingBackend::ResolveGpuTimingQueries()
+{
+    FrameContext& frameContext = m_frameContexts[m_frameIndex];
+    if (!m_gpuTimingSupported || !m_gpuTimestampQueryHeap || !frameContext.gpuTimestampReadback || !m_commandList)
+    {
+        return;
+    }
+
+    m_commandList->ResolveQueryData(
+        m_gpuTimestampQueryHeap.Get(),
+        D3D12_QUERY_TYPE_TIMESTAMP,
+        m_frameIndex * GpuTimestampCount,
+        GpuTimestampCount,
+        frameContext.gpuTimestampReadback.Get(),
+        0);
+    frameContext.gpuTimingPending = true;
+}
+
+void D3D12PathTracingBackend::ReadbackGpuTimingQueries(UINT frameIndex)
+{
+    if (frameIndex >= FrameCount)
+    {
+        return;
+    }
+
+    FrameContext& frameContext = m_frameContexts[frameIndex];
+    if (!frameContext.gpuTimingPending && !frameContext.qualityCountersPending &&
+        !frameContext.benchmarkMetricsPending)
+    {
+        return;
+    }
+
+    GpuTimingSample timing;
+    if (frameContext.gpuTimingPending && frameContext.gpuTimestampReadback && m_gpuTimestampFrequency != 0)
+    {
+        D3D12_RANGE readRange = { 0, sizeof(UINT64) * GpuTimestampCount };
+        void* mappedData = nullptr;
+        if (SUCCEEDED(frameContext.gpuTimestampReadback->Map(0, &readRange, &mappedData)) && mappedData)
+        {
+            const UINT64* timestamps = static_cast<const UINT64*>(mappedData);
+            const UINT64 frameBegin = timestamps[GpuTimestampFrameBegin];
+            const UINT64 afterPathTrace = timestamps[GpuTimestampAfterPathTrace];
+            const UINT64 afterRestirCandidate = timestamps[GpuTimestampAfterRestirCandidate];
+            const UINT64 afterRestirTemporal = timestamps[GpuTimestampAfterRestirTemporal];
+            const UINT64 afterRestirSpatial = timestamps[GpuTimestampAfterRestirSpatial];
+            const UINT64 afterRestirShade = timestamps[GpuTimestampAfterRestirShade];
+            const UINT64 afterRestirPublish = timestamps[GpuTimestampAfterRestirPublish];
+            const UINT64 afterDenoisePrepare = timestamps[GpuTimestampAfterDenoisePrepare];
+            const UINT64 afterDenoiseCore = timestamps[GpuTimestampAfterDenoiseCore];
+            const UINT64 afterDenoiseComposite = timestamps[GpuTimestampAfterDenoiseComposite];
+            const UINT64 afterFinalTaa = timestamps[GpuTimestampAfterFinalTaa];
+            const UINT64 afterQualityCounters = timestamps[GpuTimestampAfterQualityCounters];
+            const UINT64 afterHistoryPublish = timestamps[GpuTimestampAfterHistoryPublish];
+            const UINT64 afterCopy = timestamps[GpuTimestampAfterCopy];
+            const UINT64 frameEnd = timestamps[GpuTimestampFrameEnd];
+            D3D12_RANGE writeRange = { 0, 0 };
+            frameContext.gpuTimestampReadback->Unmap(0, &writeRange);
+
+            if (afterPathTrace >= frameBegin &&
+                afterRestirCandidate >= afterPathTrace &&
+                afterRestirTemporal >= afterRestirCandidate &&
+                afterRestirSpatial >= afterRestirTemporal &&
+                afterRestirShade >= afterRestirSpatial &&
+                afterRestirPublish >= afterRestirShade &&
+                afterDenoisePrepare >= afterRestirPublish &&
+                afterDenoiseCore >= afterDenoisePrepare &&
+                afterDenoiseComposite >= afterDenoiseCore &&
+                afterFinalTaa >= afterDenoiseComposite &&
+                afterQualityCounters >= afterFinalTaa &&
+                afterHistoryPublish >= afterQualityCounters &&
+                afterCopy >= afterHistoryPublish &&
+                frameEnd >= afterCopy)
+            {
+                const double tickToMs = 1000.0 / static_cast<double>(m_gpuTimestampFrequency);
+                timing.pathTraceMs = static_cast<double>(afterPathTrace - frameBegin) * tickToMs;
+                timing.restirCandidateMs = static_cast<double>(afterRestirCandidate - afterPathTrace) * tickToMs;
+                timing.restirTemporalMs = static_cast<double>(afterRestirTemporal - afterRestirCandidate) * tickToMs;
+                timing.restirSpatialMs = static_cast<double>(afterRestirSpatial - afterRestirTemporal) * tickToMs;
+                timing.restirShadeMs = static_cast<double>(afterRestirShade - afterRestirSpatial) * tickToMs;
+                timing.restirPublishMs = static_cast<double>(afterRestirPublish - afterRestirShade) * tickToMs;
+                timing.restirMs = static_cast<double>(afterRestirPublish - afterPathTrace) * tickToMs;
+                timing.denoisePrepareMs = static_cast<double>(afterDenoisePrepare - afterRestirPublish) * tickToMs;
+                timing.denoiseCoreMs = static_cast<double>(afterDenoiseCore - afterDenoisePrepare) * tickToMs;
+                timing.denoiseCompositeMs = static_cast<double>(afterDenoiseComposite - afterDenoiseCore) * tickToMs;
+                timing.finalTaaMs = static_cast<double>(afterFinalTaa - afterDenoiseComposite) * tickToMs;
+                timing.qualityCountersMs = static_cast<double>(afterQualityCounters - afterFinalTaa) * tickToMs;
+                timing.historyPublishMs = static_cast<double>(afterHistoryPublish - afterQualityCounters) * tickToMs;
+                // Preserve the legacy aggregate: denoiser, final TAA,
+                // diagnostics and guide publication are all included.
+                timing.denoiseMs = static_cast<double>(afterHistoryPublish - afterRestirPublish) * tickToMs;
+                timing.copyMs = static_cast<double>(afterCopy - afterHistoryPublish) * tickToMs;
+                timing.uiMs = static_cast<double>(frameEnd - afterCopy) * tickToMs;
+                timing.pipelineMs = static_cast<double>(frameEnd - frameBegin) * tickToMs;
+                timing.valid = true;
+            }
+        }
+    }
+    frameContext.gpuTimingPending = false;
+
+    if (frameContext.qualityCountersPending)
+    {
+        if (!frameContext.benchmarkMetricsPending || !frameContext.qualityCounterReadback)
+        {
+            throw std::runtime_error("GPU quality-counter readback lost its benchmark submission association.");
+        }
+        D3D12_RANGE qualityReadRange = { 0, static_cast<SIZE_T>(m_qualityCounterBufferSize) };
+        void* mappedQualityData = nullptr;
+        ThrowIfFailed(frameContext.qualityCounterReadback->Map(0, &qualityReadRange, &mappedQualityData));
+        if (!mappedQualityData)
+        {
+            throw std::runtime_error("GPU quality-counter readback returned no data.");
+        }
+        std::string qualityDiagnostics;
+        const bool qualityValid = lookdevpt::benchmark::AggregateQualityCounterTiles(
+            static_cast<const lookdevpt::benchmark::QualityCounterTileV1*>(mappedQualityData),
+            m_qualityCounterTileCount,
+            frameContext.benchmarkMetrics,
+            qualityDiagnostics);
+        D3D12_RANGE qualityWriteRange = { 0, 0 };
+        frameContext.qualityCounterReadback->Unmap(0, &qualityWriteRange);
+        frameContext.qualityCountersPending = false;
+        if (!qualityValid)
+        {
+            throw std::runtime_error("GPU quality-counter aggregation failed: " + qualityDiagnostics);
+        }
+    }
+
+    // WaitForPreviousFrame may visit contexts by swap-chain index rather than
+    // submission order. Never let an older completed context replace newer UI
+    // timing statistics.
+    if (frameContext.submissionSerial >= m_gpuTimingFrameSerial)
+    {
+        m_gpuTimingFrameSerial = frameContext.submissionSerial;
+        m_gpuTimingValid = timing.valid;
+        if (timing.valid)
+        {
+            m_gpuFrameMs = timing.pipelineMs;
+            m_gpuPathTraceMs = timing.pathTraceMs;
+            m_gpuRestirMs = timing.restirMs;
+            m_gpuRestirCandidateMs = timing.restirCandidateMs;
+            m_gpuRestirTemporalMs = timing.restirTemporalMs;
+            m_gpuRestirSpatialMs = timing.restirSpatialMs;
+            m_gpuRestirShadeMs = timing.restirShadeMs;
+            m_gpuRestirPublishMs = timing.restirPublishMs;
+            m_gpuDenoiseMs = timing.denoiseMs;
+            m_gpuDenoisePrepareMs = timing.denoisePrepareMs;
+            m_gpuDenoiseCoreMs = timing.denoiseCoreMs;
+            m_gpuDenoiseCompositeMs = timing.denoiseCompositeMs;
+            m_gpuFinalTaaMs = timing.finalTaaMs;
+            m_gpuQualityCountersMs = timing.qualityCountersMs;
+            m_gpuHistoryPublishMs = timing.historyPublishMs;
+            m_gpuCopyMs = timing.copyMs;
+            m_gpuUiMs = timing.uiMs;
+        }
+    }
+
+    CompleteBenchmarkFrame(frameContext, timing);
 }
 
 void D3D12PathTracingBackend::BuildUI()
@@ -5132,6 +7863,16 @@ void D3D12PathTracingBackend::BuildUI()
             {
                 m_pendingFileDialog = PendingFileDialog::SaveProjectAs;
             }
+            ImGui::Separator();
+            const bool canSaveStartupSettings = !m_projectPath.empty() || !m_scenePath.empty();
+            if (ImGui::MenuItem("Save Startup Settings", nullptr, false, canSaveStartupSettings))
+            {
+                SaveStartupSettingsToDisk();
+            }
+            if (ImGui::MenuItem("Clear Startup Settings"))
+            {
+                DeleteStartupSettings();
+            }
             ImGui::EndMenu();
         }
         ImGui::EndMainMenuBar();
@@ -5141,7 +7882,8 @@ void D3D12PathTracingBackend::BuildUI()
 
     ImGui::SetNextWindowPos(ImVec2(24.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 340.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Viewport");
+    if (ImGui::Begin("Viewport"))
+    {
     ImGui::PushItemWidth(250.0f);
     ImGui::TextUnformatted("D3D12LookDevPT");
     if (!m_scenePath.empty())
@@ -5157,6 +7899,10 @@ void D3D12PathTracingBackend::BuildUI()
     {
         ImGui::TextWrapped("%s%s", m_projectDiagnostics.c_str(), m_projectDirty ? " *" : "");
     }
+    if (!m_startupDiagnostics.empty())
+    {
+        ImGui::TextWrapped("%s", m_startupDiagnostics.c_str());
+    }
     if (ImGui::Button("Open Scene"))
     {
         m_pendingFileDialog = PendingFileDialog::OpenScene;
@@ -5170,7 +7916,7 @@ void D3D12PathTracingBackend::BuildUI()
     if (ImGui::Combo("Render Mode", &modeIndex, RenderModeLabels, _countof(RenderModeLabels)))
     {
         m_mode = static_cast<PathTracingMode>(std::clamp(modeIndex, 0, 3));
-        m_pendingGpuResourceRefresh = true;
+        RequestGpuResourceRefresh(PendingGpuResourceRefresh::FullScene);
         m_projectDirty = true;
     }
     const char* displayResolutionItems[] = { "720p (1280 x 720)", "1080p (1920 x 1080)", "4K (3840 x 2160)" };
@@ -5178,8 +7924,14 @@ void D3D12PathTracingBackend::BuildUI()
     {
         ApplyBistroDisplayResolution(Win32Application::GetHwnd(), m_displayResolutionPreset);
     }
-    if (ImGui::Combo("Debug View", &m_debugViewMode, DebugViewLabels, _countof(DebugViewLabels))) ResetAccumulation();
-    if (ImGui::Checkbox("Normal Map Y Flip", &m_debugNormalMapYFlip)) ResetAccumulation();
+    if (ImGui::Combo("Debug View", &m_debugViewMode, DebugViewLabels, _countof(DebugViewLabels)))
+    {
+        InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
+    }
+    if (ImGui::Checkbox("Normal Map Y Flip", &m_debugNormalMapYFlip))
+    {
+        InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
+    }
     int toneMapperIndex = static_cast<int>(m_toneMapper);
     if (ImGui::Combo("Tone Mapper", &toneMapperIndex, ToneMapperLabels, _countof(ToneMapperLabels)))
     {
@@ -5199,11 +7951,13 @@ void D3D12PathTracingBackend::BuildUI()
     }
     if (ImGui::Button("Reset Accumulation")) ResetAccumulation();
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(400.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 380.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Scene");
+    if (ImGui::Begin("Scene"))
+    {
     ImGui::PushItemWidth(240.0f);
     ImGui::Text("Meshes: %zu", m_scene.draws.size());
     ImGui::Text("Materials: %zu", m_scene.materials.size());
@@ -5230,16 +7984,18 @@ void D3D12PathTracingBackend::BuildUI()
         ResetAccumulation();
         m_projectDirty = true;
     }
-    if (ImGui::Button("Reset Camera View")) { ResetCameraView(); ResetRenderingHistory(); m_projectDirty = true; }
+    if (ImGui::Button("Reset Camera View")) { ResetCameraView(); InvalidateHistory(rb::FrameChangeMask::CameraCut); m_projectDirty = true; }
     if (ImGui::SliderFloat("Move Speed", &m_baseMoveSpeed, 0.1f, 50.0f, "%.1f")) m_camera.SetMoveSpeeds(m_baseMoveSpeed, m_fastMoveSpeed);
     if (ImGui::SliderFloat("Fast Speed", &m_fastMoveSpeed, 0.1f, 100.0f, "%.1f")) m_camera.SetMoveSpeeds(m_baseMoveSpeed, m_fastMoveSpeed);
     if (ImGui::Button("Reset Camera Speed")) ResetCameraSpeeds();
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(24.0f, 340.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 380.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Material");
+    if (ImGui::Begin("Material"))
+    {
     ImGui::PushItemWidth(250.0f);
     if (m_scene.materials.empty())
     {
@@ -5284,7 +8040,10 @@ void D3D12PathTracingBackend::BuildUI()
                 if (ImGui::Selectable(label.c_str(), m_selectedMaterial == static_cast<int>(i)))
                 {
                     m_selectedMaterial = static_cast<int>(i);
-                    ResetAccumulation();
+                    if (m_materialFocusMode != MaterialFocusMode::Normal)
+                    {
+                        InvalidateHistory(rb::FrameChangeMask::View);
+                    }
                 }
             }
             ImGui::EndCombo();
@@ -5303,6 +8062,9 @@ void D3D12PathTracingBackend::BuildUI()
             if (ImGui::BeginTabItem("Properties"))
             {
                 bool materialChanged = false;
+                const bool alphaMaskedBeforeEdit = material.alphaMasked;
+                const float alphaCutoffBeforeEdit = material.alphaCutoff;
+                const float baseAlphaBeforeEdit = material.baseColorFactor.w;
                 float baseColor[] = { material.baseColorFactor.x, material.baseColorFactor.y, material.baseColorFactor.z, material.baseColorFactor.w };
                 float emissive[] = { material.emissiveFactor.x, material.emissiveFactor.y, material.emissiveFactor.z, material.emissiveFactor.w };
                 if (ImGui::ColorEdit4("Base Color", baseColor))
@@ -5327,18 +8089,29 @@ void D3D12PathTracingBackend::BuildUI()
                 if (ImGui::Combo("Material Focus", &focusMode, MaterialFocusLabels, _countof(MaterialFocusLabels)))
                 {
                     m_materialFocusMode = static_cast<MaterialFocusMode>(std::clamp(focusMode, 0, 2));
-                    ResetAccumulation();
+                    InvalidateHistory(rb::FrameChangeMask::View);
                     m_projectDirty = true;
                 }
                 if (ImGui::Button("Reset To Source"))
                 {
+                    const MaterialSnapshot beforeReset = CaptureMaterialSnapshot(m_selectedMaterial);
                     ResetMaterialToSource(m_selectedMaterial);
-                    m_pendingGpuResourceRefresh = true;
+                    const MaterialSnapshot afterReset = CaptureMaterialSnapshot(m_selectedMaterial);
+                    RequestGpuResourceRefresh(RequiresMaterialBlasRebuild(beforeReset, afterReset)
+                        ? PendingGpuResourceRefresh::FullScene
+                        : PendingGpuResourceRefresh::MaterialTextures);
                     m_projectDirty = true;
                 }
                 if (materialChanged)
                 {
-                    m_pendingGpuResourceRefresh = true;
+                    const bool alphaModeChanged = alphaMaskedBeforeEdit != material.alphaMasked;
+                    InvalidateHistory(alphaModeChanged ? rb::FrameChangeMask::Geometry : rb::FrameChangeMask::Material);
+                    const bool alphaCoverageChanged = alphaMaskedBeforeEdit != material.alphaMasked
+                        || alphaCutoffBeforeEdit != material.alphaCutoff
+                        || baseAlphaBeforeEdit != material.baseColorFactor.w;
+                    RequestGpuResourceRefresh(alphaModeChanged
+                        ? PendingGpuResourceRefresh::FullScene
+                        : (alphaCoverageChanged ? PendingGpuResourceRefresh::MaterialTextures : PendingGpuResourceRefresh::MaterialData));
                     m_projectDirty = true;
                 }
                 ImGui::EndTabItem();
@@ -5353,7 +8126,9 @@ void D3D12PathTracingBackend::BuildUI()
                     ImGui::SeparatorText(TextureSlotLabels[slot]);
                     ImGui::TextWrapped("Source: %s", sourcePath.empty() ? "<fallback>" : WideToUtf8(sourcePath).c_str());
                     ImGui::TextWrapped("Current: %s", material.textures[slot].empty() ? "<fallback>" : WideToUtf8(material.textures[slot]).c_str());
-                    ImGui::Text("Override: %s  Exists: %s", overrideEnabled ? "yes" : "no", (!material.textures[slot].empty() && std::filesystem::exists(material.textures[slot])) ? "yes" : "no");
+                    const bool textureExists = static_cast<size_t>(m_selectedMaterial) < m_materialTextureExists.size() &&
+                        m_materialTextureExists[m_selectedMaterial][slot];
+                    ImGui::Text("Override: %s  Exists: %s", overrideEnabled ? "yes" : "no", textureExists ? "yes" : "no");
                     if (static_cast<size_t>(m_selectedMaterial) < m_materialTextureIndices.size())
                     {
                         const UINT textureIndex = m_materialTextureIndices[m_selectedMaterial][slot];
@@ -5368,21 +8143,15 @@ void D3D12PathTracingBackend::BuildUI()
                         const std::wstring path = OpenPathDialog(L"Texture Images\0*.png;*.jpg;*.jpeg;*.tga;*.dds;*.hdr;*.bmp\0All Files\0*.*\0");
                         if (!path.empty())
                         {
-                            const MaterialSnapshot before = CaptureMaterialSnapshot(m_selectedMaterial);
                             std::string textureDiagnostics;
                             if (ApplyMaterialTextureOverride(m_selectedMaterial, slot, path, true, textureDiagnostics))
                             {
-                                try
-                                {
-                                    CreateGpuResourcesForCurrentScene();
-                                    m_projectDirty = true;
-                                }
-                                catch (const std::exception& ex)
-                                {
-                                    ApplyMaterialSnapshot(m_selectedMaterial, before, true);
-                                    CreateGpuResourcesForCurrentScene();
-                                    m_projectDiagnostics = ex.what();
-                                }
+                                // BuildUI runs after this frame's constants were
+                                // written.  Defer the descriptor/material refresh
+                                // to OnUpdate so the invalid history-domain mask
+                                // and the new texture become visible together.
+                                RequestGpuResourceRefresh(PendingGpuResourceRefresh::MaterialTextures);
+                                m_projectDirty = true;
                             }
                             else
                             {
@@ -5395,7 +8164,7 @@ void D3D12PathTracingBackend::BuildUI()
                     {
                         std::string textureDiagnostics;
                         ApplyMaterialTextureOverride(m_selectedMaterial, slot, {}, true, textureDiagnostics);
-                        m_pendingGpuResourceRefresh = true;
+                        RequestGpuResourceRefresh(PendingGpuResourceRefresh::MaterialTextures);
                         m_projectDirty = true;
                     }
                     ImGui::SameLine();
@@ -5403,7 +8172,7 @@ void D3D12PathTracingBackend::BuildUI()
                     {
                         std::string textureDiagnostics;
                         ApplyMaterialTextureOverride(m_selectedMaterial, slot, {}, false, textureDiagnostics);
-                        m_pendingGpuResourceRefresh = true;
+                        RequestGpuResourceRefresh(PendingGpuResourceRefresh::MaterialTextures);
                         m_projectDirty = true;
                     }
                     ImGui::PopID();
@@ -5439,15 +8208,21 @@ void D3D12PathTracingBackend::BuildUI()
                 }
                 if (m_hasMaterialCompareA && ImGui::Button("Apply A"))
                 {
+                    const MaterialSnapshot beforeApply = CaptureMaterialSnapshot(m_selectedMaterial);
                     ApplyMaterialSnapshot(m_selectedMaterial, m_materialCompareA, true);
-                    m_pendingGpuResourceRefresh = true;
+                    RequestGpuResourceRefresh(RequiresMaterialBlasRebuild(beforeApply, m_materialCompareA)
+                        ? PendingGpuResourceRefresh::FullScene
+                        : PendingGpuResourceRefresh::MaterialTextures);
                     m_projectDirty = true;
                 }
                 ImGui::SameLine();
                 if (m_hasMaterialCompareB && ImGui::Button("Apply B"))
                 {
+                    const MaterialSnapshot beforeApply = CaptureMaterialSnapshot(m_selectedMaterial);
                     ApplyMaterialSnapshot(m_selectedMaterial, m_materialCompareB, true);
-                    m_pendingGpuResourceRefresh = true;
+                    RequestGpuResourceRefresh(RequiresMaterialBlasRebuild(beforeApply, m_materialCompareB)
+                        ? PendingGpuResourceRefresh::FullScene
+                        : PendingGpuResourceRefresh::MaterialTextures);
                     m_projectDirty = true;
                 }
                 ImGui::Separator();
@@ -5463,14 +8238,18 @@ void D3D12PathTracingBackend::BuildUI()
                     ImGui::SameLine();
                     if (ImGui::Button("Apply"))
                     {
+                        const MaterialSnapshot beforeApply = CaptureMaterialSnapshot(m_selectedMaterial);
                         ApplyMaterialSnapshot(m_selectedMaterial, variant.snapshot, true);
-                        m_pendingGpuResourceRefresh = true;
+                        RequestGpuResourceRefresh(RequiresMaterialBlasRebuild(beforeApply, variant.snapshot)
+                            ? PendingGpuResourceRefresh::FullScene
+                            : PendingGpuResourceRefresh::MaterialTextures);
                         m_projectDirty = true;
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Delete"))
                     {
                         m_materialVariants.erase(m_materialVariants.begin() + static_cast<std::ptrdiff_t>(i));
+                        ++m_mcpMaterialCatalogRevision;
                         m_projectDirty = true;
                         ImGui::PopID();
                         break;
@@ -5522,15 +8301,17 @@ void D3D12PathTracingBackend::BuildUI()
         }
     }
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(400.0f, 370.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 430.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Lighting");
+    if (ImGui::Begin("Lighting"))
+    {
     ImGui::PushItemWidth(240.0f);
     auto resetLightingSettings = [&]()
     {
-        ResetRenderingHistory();
+        InvalidateHistory(rb::FrameChangeMask::Light);
         m_projectDirty = true;
     };
     if (ImGui::SliderFloat3("Light Direction", m_lightDirection, -1.0f, 1.0f)) resetLightingSettings();
@@ -5557,47 +8338,74 @@ void D3D12PathTracingBackend::BuildUI()
     if (ImGui::Checkbox("Procedural Area Lights", &m_proceduralLightsEnabled)) resetLightingSettings();
     if (ImGui::SliderFloat("Area Light Intensity", &m_proceduralLightIntensity, 0.0f, 50.0f, "%.2f")) resetLightingSettings();
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(760.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 380.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Path Tracing");
+    if (ImGui::Begin("Path Tracing"))
+    {
     ImGui::PushItemWidth(240.0f);
-    if (ImGui::SliderInt("Samples / Frame", &m_giSamplesPerFrame, 1, 8)) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderInt("Max Bounces", &m_maxPathBounces, 1, 8)) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderInt("Min Bounces", &m_minPathBounces, 0, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
+    if (ImGui::SliderInt("Samples / Frame", &m_giSamplesPerFrame, 1, 8)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderInt("Max Bounces", &m_maxPathBounces, 1, 8)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderInt("Min Bounces", &m_minPathBounces, 0, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
     if (m_minPathBounces > m_maxPathBounces) m_minPathBounces = m_maxPathBounces;
-    if (ImGui::SliderFloat("Radiance Clamp", &m_giRadianceClamp, 1.0f, 100.0f, "%.1f")) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderFloat("Temporal Clamp", &m_giTemporalClampScale, 0.25f, 4.0f, "%.2f")) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderInt("Max Accum Samples", &m_maxAccumulatedFrames, 1, 4096)) { ResetRenderingHistory(); m_projectDirty = true; }
+    if (ImGui::SliderFloat("Radiance Clamp", &m_giRadianceClamp, 1.0f, 100.0f, "%.1f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderFloat("Temporal Clamp", &m_giTemporalClampScale, 0.25f, 4.0f, "%.2f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderInt("Max Accum Samples", &m_maxAccumulatedFrames, 1, 4096)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
     ImGui::Checkbox("Freeze Accumulation", &m_freezeAccumulation);
     ImGui::Separator();
-    if (ImGui::Checkbox("Adaptive Samples", &m_adaptiveSamplingEnabled)) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderInt("Max Adaptive SPP", &m_maxAdaptiveSamplesPerPixel, 1, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderFloat("Variance Threshold", &m_adaptiveVarianceThreshold, 0.02f, 1.0f, "%.2f")) { ResetRenderingHistory(); m_projectDirty = true; }
-    if (ImGui::SliderFloat("Disocclusion Boost", &m_adaptiveDisocclusionBoost, 0.0f, 4.0f, "%.2f")) { ResetRenderingHistory(); m_projectDirty = true; }
+    if (ImGui::Checkbox("Adaptive Samples", &m_adaptiveSamplingEnabled)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderInt("Max Adaptive SPP", &m_maxAdaptiveSamplesPerPixel, 1, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderFloat("Variance Threshold", &m_adaptiveVarianceThreshold, 0.02f, 1.0f, "%.2f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+    if (ImGui::SliderFloat("Disocclusion Boost", &m_adaptiveDisocclusionBoost, 0.0f, 4.0f, "%.2f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(760.0f, 370.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 620.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Denoise");
+    if (ImGui::Begin("Denoise"))
+    {
     ImGui::PushItemWidth(240.0f);
     auto resetDenoiseSettings = [&]()
     {
-        ResetRenderingHistory();
+        InvalidateHistory(rb::FrameChangeMask::DenoiserSettings);
         m_projectDirty = true;
     };
-    const char* denoiseBackendItems[] = { "Internal", "DLSS Ray Reconstruction", "Off" };
-    int denoiseBackendIndex = m_denoiseBackend == DenoiseBackend::DlssRayReconstruction ? 1 : m_denoiseBackend == DenoiseBackend::Off ? 2 : 0;
+    const char* denoiseBackendItems[] = { "Internal", "NRD REBLUR", "NRD RELAX", "DLSS Ray Reconstruction", "Off" };
+    int denoiseBackendIndex = 0;
+    if (m_denoiseBackend == DenoiseBackend::NrdReblur)
+    {
+        denoiseBackendIndex = 1;
+    }
+    else if (m_denoiseBackend == DenoiseBackend::NrdRelax)
+    {
+        denoiseBackendIndex = 2;
+    }
+    else if (m_denoiseBackend == DenoiseBackend::DlssRayReconstruction)
+    {
+        denoiseBackendIndex = 3;
+    }
+    else if (m_denoiseBackend == DenoiseBackend::Off)
+    {
+        denoiseBackendIndex = 4;
+    }
     if (ImGui::Combo("Denoise Backend", &denoiseBackendIndex, denoiseBackendItems, _countof(denoiseBackendItems)))
     {
-        m_denoiseBackend = denoiseBackendIndex == 1 ? DenoiseBackend::DlssRayReconstruction : denoiseBackendIndex == 2 ? DenoiseBackend::Off : DenoiseBackend::Internal;
+        m_denoiseBackend = denoiseBackendIndex == 1 ? DenoiseBackend::NrdReblur :
+            denoiseBackendIndex == 2 ? DenoiseBackend::NrdRelax :
+            denoiseBackendIndex == 3 ? DenoiseBackend::DlssRayReconstruction :
+            denoiseBackendIndex == 4 ? DenoiseBackend::Off :
+            DenoiseBackend::Internal;
         if (m_denoiseBackend == DenoiseBackend::Internal)
         {
             m_denoiserEnabled = true;
         }
+        WaitForPreviousFrame();
+        m_nrdBackendRuntime.UpdateMethod(m_device.Get(), SelectedNrdMethod());
         resetDenoiseSettings();
+        RequestGpuResourceRefresh(PendingGpuResourceRefresh::FullScene);
     }
     const char* dlssModeItems[] = { "Quality", "Balanced", "Performance", "Ultra Performance" };
     int dlssModeIndex = m_dlssMode == DlssMode::Balanced ? 1 : m_dlssMode == DlssMode::Performance ? 2 : m_dlssMode == DlssMode::UltraPerformance ? 3 : 0;
@@ -5612,7 +8420,26 @@ void D3D12PathTracingBackend::BuildUI()
         resetDenoiseSettings();
     }
     const DlssStatus& dlssStatus = m_dlssBackendRuntime.Status();
-    ImGui::Text("Active Backend: %s", m_denoiseBackend == DenoiseBackend::Off ? "Off" : (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction() ? "DLSS Ray Reconstruction" : "Internal"));
+    const NrdStatus& nrdStatus = m_nrdBackendRuntime.Status();
+    ImGui::Text("Active Backend: %s", ActiveDenoiseBackendDisplayName());
+    ImGui::Text("NRD Compiled: %s", nrdStatus.compiled ? "Yes" : "No");
+    ImGui::Text("NRD Instance: %s", nrdStatus.instanceCreated ? "Created" : "Unavailable");
+    ImGui::Text("NRD Denoiser: %s", nrdStatus.selectedDenoiser.empty() ? "-" : nrdStatus.selectedDenoiser.c_str());
+    ImGui::Text("NRD Resources: %ux%u, %u pipelines, P%u/T%u pool",
+        nrdStatus.resourceWidth,
+        nrdStatus.resourceHeight,
+        nrdStatus.pipelineCount,
+        nrdStatus.permanentPoolSize,
+        nrdStatus.transientPoolSize);
+    if (!nrdStatus.fallbackReason.empty())
+    {
+        ImGui::TextWrapped("NRD Status: %s", nrdStatus.fallbackReason.c_str());
+    }
+    if (!nrdStatus.lastError.empty())
+    {
+        ImGui::TextWrapped("NRD Last Error: %s", nrdStatus.lastError.c_str());
+    }
+    ImGui::Separator();
     ImGui::Text("DLSS Compiled: %s", dlssStatus.compiled ? "Yes" : "No");
     ImGui::Text("DLSS Runtime: %s", dlssStatus.runtimeAvailable ? "Found" : "Missing");
     ImGui::Text("DLSS Adapter Support: %s", dlssStatus.featureSupported ? "Supported" : "Unsupported");
@@ -5632,7 +8459,12 @@ void D3D12PathTracingBackend::BuildUI()
     if (ImGui::Button("Reset DLSS History"))
     {
         m_dlssBackendRuntime.ResetHistory();
-        ResetAccumulation();
+        ResetDenoiseHistory();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset NRD History"))
+    {
+        ResetDenoiseHistory();
     }
     ImGui::Separator();
     const char* noisePresetItems[] = { "Interactive Stable", "Sharp Preview", "Still Capture" };
@@ -5642,11 +8474,11 @@ void D3D12PathTracingBackend::BuildUI()
         ApplyNoisePreset(noisePresetIndex == 1 ? NoisePreset::SharpPreview : noisePresetIndex == 2 ? NoisePreset::StillCapture : NoisePreset::InteractiveStable);
         resetDenoiseSettings();
     }
-    const char* jitterModeItems[] = { "Stable16", "Halton", "Off" };
+    const char* jitterModeItems[] = { "Stable32", "Halton", "Off" };
     int jitterModeIndex = m_jitterMode == JitterMode::Halton ? 1 : m_jitterMode == JitterMode::Off ? 2 : 0;
     if (ImGui::Combo("Jitter Mode", &jitterModeIndex, jitterModeItems, _countof(jitterModeItems)))
     {
-        m_jitterMode = jitterModeIndex == 1 ? JitterMode::Halton : jitterModeIndex == 2 ? JitterMode::Off : JitterMode::Stable16;
+        m_jitterMode = jitterModeIndex == 1 ? JitterMode::Halton : jitterModeIndex == 2 ? JitterMode::Off : JitterMode::Stable32;
         resetDenoiseSettings();
     }
     if (ImGui::Button("Reset Denoise History")) ResetDenoiseHistory();
@@ -5674,45 +8506,63 @@ void D3D12PathTracingBackend::BuildUI()
     if (ImGui::SliderFloat("Albedo Sigma", &m_denoiserAlbedoSigma, 0.05f, 1.0f, "%.2f")) resetDenoiseSettings();
     if (ImGui::SliderFloat("Denoiser Strength", &m_denoiserStrength, 0.0f, 1.0f, "%.2f")) resetDenoiseSettings();
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     ImGui::SetNextWindowPos(ImVec2(1120.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 400.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("ReSTIR");
+    if (ImGui::Begin("ReSTIR"))
+    {
     ImGui::PushItemWidth(240.0f);
     if (UsesRestirReuse(m_mode))
     {
         ImGui::TextUnformatted(m_mode == PathTracingMode::ReSTIRCombined ? "ReSTIR Combined" : (m_mode == PathTracingMode::ReSTIRDI ? "ReSTIR DI" : "ReSTIR GI"));
+        if (!m_rtxdiAvailable || m_qualitySettings.restirBackend != rb::RestirBackend::Rtxdi)
+        {
+            ImGui::TextWrapped("RTXDI is unavailable or disabled; rendering uses the Baseline PT fallback. The legacy RGB pseudo-reservoir path is intentionally not executed.");
+            ImGui::Separator();
+        }
+        else if (m_mode == PathTracingMode::ReSTIR)
+        {
+            ImGui::TextWrapped("RTXDI ReSTIR GI/PT is not integrated; this mode uses Baseline PT direct and indirect lighting.");
+            ImGui::Separator();
+        }
+        else if (m_mode == PathTracingMode::ReSTIRCombined)
+        {
+            ImGui::TextWrapped("RTXDI ReSTIR DI is active. Indirect lighting remains the Baseline PT fallback until ReSTIR GI/PT integration is complete.");
+            ImGui::Separator();
+        }
         const char* temporalLabel = m_mode == PathTracingMode::ReSTIRCombined ? "GI Temporal Reuse" : "Temporal Reuse";
         const char* spatialLabel = m_mode == PathTracingMode::ReSTIRCombined ? "GI Spatial Reuse Passes" : "Spatial Reuse Passes";
         const char* candidateLabel = m_mode == PathTracingMode::ReSTIRCombined ? "GI Candidate Samples / Pixel" : "Candidate Samples / Pixel";
         const char* clampLabel = m_mode == PathTracingMode::ReSTIRCombined ? "GI Reservoir M Clamp" : "Reservoir M Clamp";
-        if (ImGui::Checkbox(temporalLabel, &m_restirTemporalReuse)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::SliderInt(spatialLabel, &m_restirSpatialReusePasses, 0, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::SliderInt("Spatial Radius", &m_restirSpatialRadius, 1, 64)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::SliderInt(candidateLabel, &m_restirCandidateSamples, 1, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::SliderFloat(clampLabel, &m_restirMClamp, 1.0f, 64.0f, "%.1f")) { ResetRenderingHistory(); m_projectDirty = true; }
+        if (ImGui::Checkbox(temporalLabel, &m_restirTemporalReuse)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::SliderInt(spatialLabel, &m_restirSpatialReusePasses, 0, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::SliderInt("Spatial Radius", &m_restirSpatialRadius, 1, 64)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::SliderInt(candidateLabel, &m_restirCandidateSamples, 1, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::SliderFloat(clampLabel, &m_restirMClamp, 1.0f, 64.0f, "%.1f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
         if (m_mode == PathTracingMode::ReSTIRCombined)
         {
-            if (ImGui::Checkbox("DI Temporal Reuse", &m_restirDiTemporalReuse)) { ResetRenderingHistory(); m_projectDirty = true; }
-            if (ImGui::SliderInt("DI Spatial Reuse Passes", &m_restirDiSpatialReusePasses, 0, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
-            if (ImGui::SliderInt("DI Candidate Samples / Pixel", &m_restirDiCandidateSamples, 1, 4)) { ResetRenderingHistory(); m_projectDirty = true; }
-            if (ImGui::SliderFloat("DI Reservoir M Clamp", &m_restirDiMClamp, 1.0f, 64.0f, "%.1f")) { ResetRenderingHistory(); m_projectDirty = true; }
+            if (ImGui::Checkbox("DI Temporal Reuse", &m_restirDiTemporalReuse)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+            if (ImGui::SliderInt("DI Spatial Reuse Passes", &m_restirDiSpatialReusePasses, 0, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+            if (ImGui::SliderInt("DI Candidate Samples / Pixel", &m_restirDiCandidateSamples, 1, 4)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+            if (ImGui::SliderFloat("DI Reservoir M Clamp", &m_restirDiMClamp, 1.0f, 64.0f, "%.1f")) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
         }
-        if (ImGui::Checkbox("Reservoir Reprojection", &m_reservoirReprojection)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::Checkbox("Reservoir Validation", &m_reservoirValidation)) { ResetRenderingHistory(); m_projectDirty = true; }
+        if (ImGui::Checkbox("Reservoir Reprojection", &m_reservoirReprojection)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::Checkbox("Reservoir Validation", &m_reservoirValidation)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
         if (UsesRestirGI(m_mode))
         {
-            if (ImGui::Checkbox("GI Validation Ray", &m_restirGiValidationRay)) { ResetRenderingHistory(); m_projectDirty = true; }
+            if (ImGui::Checkbox("GI Validation Ray", &m_restirGiValidationRay)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
         }
-        if (ImGui::SliderInt("Reservoir Max Age", &m_reservoirMaxAge, 1, 32)) { ResetRenderingHistory(); m_projectDirty = true; }
-        if (ImGui::Button("Reset Reservoirs")) ResetRenderingHistory();
+        if (ImGui::SliderInt("Reservoir Max Age", &m_reservoirMaxAge, 1, 32)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
+        if (ImGui::Button("Reset Reservoirs")) InvalidateHistory(rb::FrameChangeMask::Backend);
     }
     else
     {
         ImGui::TextUnformatted("Inactive for Baseline PT.");
     }
     ImGui::PopItemWidth();
+    }
     ImGui::End();
 
     BuildRendererStatsUI();
@@ -5722,25 +8572,50 @@ void D3D12PathTracingBackend::BuildUI()
 
 void D3D12PathTracingBackend::BuildRendererStatsUI()
 {
-    uint64_t primitiveCount = 0;
-    uint64_t submittedIndexCount = 0;
-    for (const Bistro::DrawItem& draw : m_scene.draws)
+    ImGui::SetNextWindowPos(ImVec2(1120.0f, 390.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 400.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Diagnostics / Stats"))
     {
-        submittedIndexCount += draw.indexCount;
-        primitiveCount += draw.indexCount / 3;
+        ImGui::End();
+        return;
     }
 
     const ImGuiIO& io = ImGui::GetIO();
     const float fps = io.Framerate;
     const float frameTimeMs = fps > 0.0f ? 1000.0f / fps : 0.0f;
+    const std::string_view qualityProfileName = rb::QualityProfileName(m_qualitySettings.qualityProfile);
+    const std::string_view requestedRestirBackend = rb::RestirBackendName(m_qualitySettings.restirBackend);
+    const std::string_view requestedSecondaryRate = rb::SecondaryShadingRateName(m_qualitySettings.secondaryShadingRate);
+    const bool finalTaaActive = m_qualitySettings.finalTaa &&
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill && m_finalTaaPipeline;
 
-    ImGui::SetNextWindowPos(ImVec2(1120.0f, 390.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(440.0f, 400.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Diagnostics / Stats");
     ImGui::Text("API: Direct3D 12 DXR");
     ImGui::Text("DXR Tier: %ls", PathtracingTierName(m_raytracingTier).c_str());
     ImGui::Text("FPS: %.1f", fps);
     ImGui::Text("Frame Time: %.3f ms", frameTimeMs);
+    ImGui::Text("Quality Profile: %.*s", static_cast<int>(qualityProfileName.size()), qualityProfileName.data());
+    ImGui::Text("Requested ReSTIR: %.*s", static_cast<int>(requestedRestirBackend.size()), requestedRestirBackend.data());
+    ImGui::Text("Denoise: requested %s / active %s",
+        DenoiseBackendDisplayName(m_denoiseBackend), ActiveDenoiseBackendDisplayName());
+    ImGui::Text("Final HDR TAA: %s", finalTaaActive ? "On" : "Off");
+    ImGui::Text("Secondary: requested %.*s / active %.0f%%",
+        static_cast<int>(requestedSecondaryRate.size()), requestedSecondaryRate.data(),
+        m_activeSecondaryShadingRate * 100.0f);
+    ImGui::Text("Frame / History VRAM: %.1f MiB / 512 MiB",
+        static_cast<double>(m_frameHistoryResourceBytes) / (1024.0 * 1024.0));
+    if (m_gpuTimingValid)
+    {
+        ImGui::Text("GPU PT Pipeline: %.3f ms (frame %llu)", m_gpuFrameMs, static_cast<unsigned long long>(m_gpuTimingFrameSerial));
+        ImGui::Text("  Path Trace: %.3f ms", m_gpuPathTraceMs);
+        ImGui::Text("  ReSTIR Reuse: %.3f ms", m_gpuRestirMs);
+        ImGui::Text("  Denoise: %.3f ms", m_gpuDenoiseMs);
+        ImGui::Text("  Copy: %.3f ms", m_gpuCopyMs);
+        ImGui::Text("  UI + Final Transition: %.3f ms", m_gpuUiMs);
+    }
+    else
+    {
+        ImGui::Text("GPU PT Pipeline: %s", m_gpuTimingSupported ? "Collecting" : "Unavailable");
+    }
     ImGui::Checkbox("VSync", &m_vsyncEnabled);
     ImGui::Text("Tearing: %s", m_tearingSupported ? "Supported" : "Unsupported");
     ImGui::Separator();
@@ -5748,8 +8623,8 @@ void D3D12PathTracingBackend::BuildRendererStatsUI()
     ImGui::Text("Textures: %zu", m_textures.size());
     ImGui::Text("Vertices: %zu", m_scene.vertices.size());
     ImGui::Text("Indices: %zu", m_scene.indices.size());
-    ImGui::Text("Submitted Indices: %llu", static_cast<unsigned long long>(submittedIndexCount));
-    ImGui::Text("Primitives: %llu", static_cast<unsigned long long>(primitiveCount));
+    ImGui::Text("Submitted Indices: %llu", static_cast<unsigned long long>(m_sceneSubmittedIndexCount));
+    ImGui::Text("Primitives: %llu", static_cast<unsigned long long>(m_scenePrimitiveCount));
     ImGui::Text("BLAS Geometries: %zu", m_geometryRecords.size());
     ImGui::Text("TLAS Instances: 1");
     ImGui::Text("SBT Records: %u", m_rayGenTable.recordCount + m_missTable.recordCount + m_hitGroupTable.recordCount);
@@ -5760,8 +8635,6 @@ void D3D12PathTracingBackend::BuildRendererStatsUI()
     ImGui::Text("Output: %ux%u", m_width, m_height);
     ImGui::Text("Accumulated Samples: %u", m_accumulatedFrames);
     ImGui::Text("Mode: %s", PathtracingModeName(m_mode));
-    ImGui::Text("Denoise Backend: %s", DenoiseBackendDisplayName(m_denoiseBackend));
-    ImGui::Text("Active Denoise: %s", m_denoiseBackend == DenoiseBackend::Off ? "Off" : (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction() ? "DLSS Ray Reconstruction" : "Internal"));
     ImGui::Text("Denoiser: %s (%d pass%s)", m_denoiserEnabled ? "On" : "Off", m_denoiserSpatialIterations, m_denoiserSpatialIterations == 1 ? "" : "es");
     ImGui::Text("Noise Preset: %s", NoisePresetDisplayName(m_noisePreset));
     ImGui::Text("Reconstruction: %s (%d history)", m_realtimeReconstruction ? "Realtime" : "Progressive", m_reconstructionMaxHistoryFrames);
@@ -5780,6 +8653,14 @@ void D3D12PathTracingBackend::BuildRendererStatsUI()
 
 void D3D12PathTracingBackend::BuildMcpServerUI()
 {
+    ImGui::SetNextWindowPos(ImVec2(1120.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 430.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("MCP Server"))
+    {
+        ImGui::End();
+        return;
+    }
+
     mcp::ServerSettings settings;
     {
         std::lock_guard<std::mutex> lock(m_mcpSettingsMutex);
@@ -5787,9 +8668,6 @@ void D3D12PathTracingBackend::BuildMcpServerUI()
     }
 
     const mcp::ServerStatus status = m_mcpServer.GetStatus();
-    ImGui::SetNextWindowPos(ImVec2(1120.0f, 560.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(460.0f, 430.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("MCP Server");
 
     ImGui::Text("Status: %s", status.running ? "Running" : "Stopped");
     ImGui::TextWrapped("Endpoint: %s", status.endpoint.c_str());
@@ -5962,9 +8840,17 @@ void D3D12PathTracingBackend::OnWindowMessage(UINT message, WPARAM wParam, LPARA
 
     if (message == WM_SIZE)
     {
+        const bool wasMinimized = m_minimized;
         m_minimized = wParam == SIZE_MINIMIZED;
         if (!m_minimized)
         {
+            if (wasMinimized)
+            {
+                // A restore can keep the same dimensions, in which case Resize
+                // would not provide the reset. Treat the visibility gap as a
+                // cut because no temporal histories were produced while hidden.
+                InvalidateHistory(rb::FrameChangeMask::CameraCut);
+            }
             const UINT width = static_cast<UINT>(LOWORD(lParam));
             const UINT height = static_cast<UINT>(HIWORD(lParam));
             if (width > 0 && height > 0 && (width != m_width || height != m_height))
@@ -5997,6 +8883,15 @@ void D3D12PathTracingBackend::ParseCommandLineArgs(WCHAR* argv[], int argc)
 {
     DXSample::ParseCommandLineArgs(argv, argc);
 
+    const lookdevpt::benchmark::CommandLineParseResult benchmarkCommandLine =
+        lookdevpt::benchmark::ParseCommandLine(argc, argv, false);
+    m_benchmarkCommandLineValid = benchmarkCommandLine.ok;
+    m_benchmarkDiagnostics = benchmarkCommandLine.diagnostics;
+    if (benchmarkCommandLine.ok)
+    {
+        m_benchmarkOptions = benchmarkCommandLine.options;
+    }
+
     auto matchesPathArgument = [](const std::wstring& argument, const wchar_t* prefix)
     {
         const size_t prefixLength = wcslen(prefix);
@@ -6023,15 +8918,29 @@ void D3D12PathTracingBackend::ParseCommandLineArgs(WCHAR* argv[], int argc)
     for (int i = 1; i < argc; ++i)
     {
         const std::wstring argument = argv[i];
-        if (matchesPathArgument(argument, L"--scene") || matchesPathArgument(argument, L"-scene") || matchesPathArgument(argument, L"/scene"))
+        if (matchesPathArgument(argument, L"--startup-config") || matchesPathArgument(argument, L"-startup-config") || matchesPathArgument(argument, L"/startup-config"))
+        {
+            const wchar_t* prefix = argument.starts_with(L"--startup-config") ? L"--startup-config" : argument.starts_with(L"/startup-config") ? L"/startup-config" : L"-startup-config";
+            m_startupSettingsPath = consumePathArgument(i, prefix);
+            m_hasStartupSettingsPath = true;
+        }
+        else if (matchesPathArgument(argument, L"--project") || matchesPathArgument(argument, L"-project") || matchesPathArgument(argument, L"/project"))
+        {
+            const wchar_t* prefix = argument.starts_with(L"--project") ? L"--project" : argument.starts_with(L"/project") ? L"/project" : L"-project";
+            m_startupProjectPath = consumePathArgument(i, prefix);
+            m_hasCommandLineProjectPath = true;
+        }
+        else if (matchesPathArgument(argument, L"--scene") || matchesPathArgument(argument, L"-scene") || matchesPathArgument(argument, L"/scene"))
         {
             const wchar_t* prefix = argument.starts_with(L"--scene") ? L"--scene" : argument.starts_with(L"/scene") ? L"/scene" : L"-scene";
             m_startupScenePath = consumePathArgument(i, prefix);
+            m_hasCommandLineScenePath = true;
         }
         else if (matchesPathArgument(argument, L"--environment") || matchesPathArgument(argument, L"-environment") || matchesPathArgument(argument, L"/environment"))
         {
             const wchar_t* prefix = argument.starts_with(L"--environment") ? L"--environment" : argument.starts_with(L"/environment") ? L"/environment" : L"-environment";
             m_startupEnvironmentPath = consumePathArgument(i, prefix);
+            m_hasCommandLineEnvironmentPath = true;
         }
         else if (_wcsicmp(argument.c_str(), L"--mcp-server") == 0 || _wcsicmp(argument.c_str(), L"-mcp-server") == 0 || _wcsicmp(argument.c_str(), L"/mcp-server") == 0)
         {
@@ -6064,28 +8973,88 @@ void D3D12PathTracingBackend::OnDestroy()
 {
     StopMcpServer();
     m_mcpDispatcher.CancelAll("Application is shutting down.");
-    ShutdownImGui();
     WaitForPreviousFrame();
-    if (m_sceneConstantBuffer && m_mappedSceneConstants)
+    ShutdownImGui();
+    for (FrameContext& frameContext : m_frameContexts)
     {
-        m_sceneConstantBuffer->Unmap(0, nullptr);
-        m_mappedSceneConstants = nullptr;
+        if (frameContext.sceneConstantBuffer && frameContext.mappedSceneConstants)
+        {
+            frameContext.sceneConstantBuffer->Unmap(0, nullptr);
+        }
+        frameContext.mappedSceneConstants = nullptr;
     }
+    m_nrdBackendRuntime.Shutdown();
     m_dlssBackendRuntime.Shutdown();
-    CloseHandle(m_fenceEvent);
+    if (m_fenceEvent)
+    {
+        CloseHandle(m_fenceEvent);
+        m_fenceEvent = nullptr;
+    }
+}
+
+void D3D12PathTracingBackend::WaitForFrameContext(UINT frameIndex)
+{
+    if (frameIndex >= FrameCount || !m_fence || !m_fenceEvent)
+    {
+        return;
+    }
+
+    FrameContext& frameContext = m_frameContexts[frameIndex];
+    if (frameContext.fenceValue != 0 && m_fence->GetCompletedValue() < frameContext.fenceValue)
+    {
+        ThrowIfFailed(m_fence->SetEventOnCompletion(frameContext.fenceValue, m_fenceEvent));
+        const auto waitStart = std::chrono::steady_clock::now();
+        WaitForSingleObject(m_fenceEvent, INFINITE);
+        if (m_benchmarkHarness && !m_benchmarkFinished)
+        {
+            m_benchmarkCpuFenceWaitMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - waitStart).count();
+        }
+    }
+
+    if (frameContext.fenceValue != 0)
+    {
+        ReadbackGpuTimingQueries(frameIndex);
+        frameContext.fenceValue = 0;
+    }
+}
+
+UINT64 D3D12PathTracingBackend::SignalFrameAndAdvance()
+{
+    FrameContext& submittedFrame = m_frameContexts[m_frameIndex];
+    const UINT64 submissionSerial = m_nextSubmissionSerial++;
+    const UINT64 fenceValue = m_fenceValue++;
+    ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), fenceValue));
+    submittedFrame.submissionSerial = submissionSerial;
+    submittedFrame.fenceValue = fenceValue;
+    m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+    return submissionSerial;
 }
 
 void D3D12PathTracingBackend::WaitForPreviousFrame()
 {
-    const UINT64 fence = m_fenceValue;
-    ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), fence));
-    ++m_fenceValue;
-    if (m_fence->GetCompletedValue() < fence)
+    if (!m_commandQueue || !m_fence || !m_fenceEvent)
     {
-        ThrowIfFailed(m_fence->SetEventOnCompletion(fence, m_fenceEvent));
+        return;
+    }
+
+    const UINT64 fenceValue = m_fenceValue++;
+    ThrowIfFailed(m_commandQueue->Signal(m_fence.Get(), fenceValue));
+    if (m_fence->GetCompletedValue() < fenceValue)
+    {
+        ThrowIfFailed(m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent));
         WaitForSingleObject(m_fenceEvent, INFINITE);
     }
-    m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+
+    for (UINT frameIndex = 0; frameIndex < FrameCount; ++frameIndex)
+    {
+        ReadbackGpuTimingQueries(frameIndex);
+        m_frameContexts[frameIndex].fenceValue = 0;
+    }
+    if (m_swapChain)
+    {
+        m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+    }
 }
 
 void D3D12PathTracingBackend::InitializeImGui()
@@ -6151,21 +9120,62 @@ void D3D12PathTracingBackend::ResetAccumulation()
 {
     m_accumulatedFrames = 0;
     m_resetAccumulationRequested = true;
+    m_validHistoryDomains &= ~rb::HistoryDomain::ReferenceAccumulation;
 }
 
 void D3D12PathTracingBackend::ResetDenoiseHistory()
 {
-    m_denoiseHistoryValid = false;
-    m_resetDenoiseHistoryRequested = true;
-    m_hasPreviousViewProjection = false;
-    m_previousJitter = XMFLOAT2(0.0f, 0.0f);
-    m_cameraMotionTrackingInitialized = false;
+    InvalidateHistoryDomains(
+        rb::HistoryDomain::Denoiser | rb::HistoryDomain::Taa,
+        rb::FrameChangeMask::DenoiserSettings);
+}
+
+void D3D12PathTracingBackend::InvalidateHistory(rb::FrameChangeMask changes)
+{
+    InvalidateHistoryDomains(rb::HistoryDomainsForChange(changes), changes);
+}
+
+void D3D12PathTracingBackend::InvalidateHistoryDomains(rb::HistoryDomain domains, rb::FrameChangeMask changes)
+{
+    m_pendingFrameChanges |= changes;
+    m_validHistoryDomains &= ~domains;
+
+    if (rb::HasAny(changes, rb::FrameChangeMask::Geometry))
+    {
+        ++m_frameState.revisions.scene;
+        ++m_frameState.revisions.geometry;
+    }
+    if (rb::HasAny(changes, rb::FrameChangeMask::Material)) ++m_frameState.revisions.material;
+    if (rb::HasAny(changes, rb::FrameChangeMask::Light)) ++m_frameState.revisions.light;
+    if (rb::HasAny(changes, rb::FrameChangeMask::Hdri)) ++m_frameState.revisions.hdri;
+    if (rb::HasAny(changes, rb::FrameChangeMask::Backend)) ++m_frameState.revisions.backend;
+    if (rb::HasAny(changes, rb::FrameChangeMask::QualityProfile)) ++m_frameState.revisions.qualityProfile;
+
+    if (rb::HasAny(domains, rb::HistoryDomain::ReferenceAccumulation))
+    {
+        ResetAccumulation();
+    }
+    if (rb::HasAny(domains, rb::HistoryDomain::Surface))
+    {
+        // Surface reprojection is the owner of the previous camera and jitter.
+        // Lighting/denoiser/TAA-only edits deliberately preserve these guides.
+        m_hasPreviousViewProjection = false;
+        m_previousJitter = XMFLOAT2(0.0f, 0.0f);
+        m_nrdCurrentJitterForFrame = XMFLOAT2(0.0f, 0.0f);
+        m_nrdPreviousJitterForFrame = XMFLOAT2(0.0f, 0.0f);
+        m_cameraMotionTrackingInitialized = false;
+    }
+    if (rb::HasAny(domains, rb::HistoryDomain::Denoiser))
+    {
+        m_denoiseHistoryValid = false;
+        m_resetDenoiseHistoryRequested = true;
+        m_nrdBackendRuntime.ResetHistory();
+    }
 }
 
 void D3D12PathTracingBackend::ResetRenderingHistory()
 {
-    ResetAccumulation();
-    ResetDenoiseHistory();
+    InvalidateHistoryDomains(rb::HistoryDomain::All, rb::FrameChangeMask::ManualReset);
 }
 
 void D3D12PathTracingBackend::ApplyNoisePreset(NoisePreset preset)
@@ -6176,7 +9186,7 @@ void D3D12PathTracingBackend::ApplyNoisePreset(NoisePreset preset)
     m_realtimeReconstruction = true;
     m_cameraJitter = preset != NoisePreset::StillCapture;
     m_temporalStabilityEnabled = true;
-    m_jitterMode = JitterMode::Stable16;
+    m_jitterMode = JitterMode::Stable32;
 
     switch (preset)
     {
@@ -6226,14 +9236,267 @@ void D3D12PathTracingBackend::ApplyNoisePreset(NoisePreset preset)
     }
 }
 
+void D3D12PathTracingBackend::ApplyQualitySettingsToRenderer()
+{
+    m_overBudgetFrameCount = 0;
+    m_underBudgetFrameCount = 0;
+    m_rayBudgetBouncePenalty = 0;
+    m_rayBudgetExtraSampleEnabled = true;
+    m_autoSecondaryHalfActive = false;
+    m_activeSecondaryShadingRate =
+        m_qualitySettings.qualityProfile == rb::QualityProfile::InteractiveGame &&
+        m_qualitySettings.secondaryShadingRate == rb::SecondaryShadingRate::AdaptiveHalf
+        ? 0.5f
+        : 1.0f;
+
+    switch (m_qualitySettings.qualityProfile)
+    {
+    case rb::QualityProfile::SharpPreview:
+        ApplyNoisePreset(NoisePreset::SharpPreview);
+        m_denoiseBackend = DenoiseBackend::NrdRelax;
+        m_denoiserEnabled = true;
+        m_adaptiveSamplingEnabled = true;
+        m_giRadianceClamp = 8.0f;
+        break;
+    case rb::QualityProfile::ReferenceStill:
+        ApplyNoisePreset(NoisePreset::StillCapture);
+        m_mode = PathTracingMode::Pathtracing;
+        m_denoiseBackend = DenoiseBackend::Off;
+        m_denoiserEnabled = false;
+        m_realtimeReconstruction = false;
+        m_temporalStabilityEnabled = false;
+        m_adaptiveSamplingEnabled = false;
+        m_giRadianceClamp = 0.0f;
+        m_maxAccumulatedFrames = static_cast<int>((std::min)(m_qualitySettings.referenceSpp, 1048576u));
+        m_maxPathBounces = 8;
+        m_minPathBounces = 3;
+        break;
+    case rb::QualityProfile::InteractiveGame:
+    default:
+        ApplyNoisePreset(NoisePreset::InteractiveStable);
+        m_denoiseBackend = DenoiseBackend::NrdReblur;
+        m_denoiserEnabled = true;
+        m_adaptiveSamplingEnabled = true;
+        m_giRadianceClamp = 8.0f;
+        break;
+    }
+
+    if (m_device)
+    {
+        WaitForPreviousFrame();
+        m_nrdBackendRuntime.UpdateMethod(m_device.Get(), SelectedNrdMethod());
+    }
+}
+
+void D3D12PathTracingBackend::UpdateRayBudget()
+{
+    constexpr int MaxAutomaticBouncePenalty = 2;
+    const bool interactiveProfile = m_qualitySettings.qualityProfile == rb::QualityProfile::InteractiveGame;
+    const bool forceAdaptiveHalf = interactiveProfile &&
+        m_qualitySettings.secondaryShadingRate == rb::SecondaryShadingRate::AdaptiveHalf;
+    const bool automaticSecondaryRate = interactiveProfile &&
+        m_qualitySettings.secondaryShadingRate == rb::SecondaryShadingRate::Auto;
+    if (!automaticSecondaryRate)
+    {
+        m_autoSecondaryHalfActive = false;
+    }
+
+    const auto updateActiveSecondaryRate = [&]()
+    {
+        // Sharp Preview and Reference Still always retain full-rate secondary
+        // transport. Explicit AdaptiveHalf is restricted to Interactive, and
+        // Auto only becomes active after every cheaper budget lever is spent.
+        m_activeSecondaryShadingRate = interactiveProfile &&
+            (forceAdaptiveHalf || (automaticSecondaryRate && m_autoSecondaryHalfActive))
+            ? 0.5f
+            : 1.0f;
+    };
+    const auto publishControllerState = [&]()
+    {
+        m_rayBudgetState.targetGpuMs = m_qualitySettings.rayBudget.targetGpuMs;
+        m_rayBudgetState.lastGpuMs = m_gpuTimingValid ? m_gpuFrameMs : 0.0;
+        m_rayBudgetState.overBudgetFrames = m_overBudgetFrameCount;
+        m_rayBudgetState.underBudgetFrames = m_underBudgetFrameCount;
+        m_rayBudgetState.extraSampleQuotaEnabled = m_rayBudgetExtraSampleEnabled;
+    };
+
+    updateActiveSecondaryRate();
+    publishControllerState();
+
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill)
+    {
+        m_giSamplesPerFrame = 1;
+        m_maxAdaptiveSamplesPerPixel = 1;
+        m_rayBudgetState.requestedSpp = 1;
+        m_rayBudgetState.effectiveSpp = 1;
+        m_rayBudgetState.requestedBounces = 8;
+        m_rayBudgetState.effectiveBounces = static_cast<uint32_t>(m_maxPathBounces);
+        m_rayBudgetState.moving = false;
+        m_autoSecondaryHalfActive = false;
+        updateActiveSecondaryRate();
+        publishControllerState();
+        return;
+    }
+
+    const rb::RayBudgetSettings& budget = m_qualitySettings.rayBudget;
+    if (m_gpuTimingValid)
+    {
+        if (m_gpuFrameMs > static_cast<double>(budget.targetGpuMs))
+        {
+            ++m_overBudgetFrameCount;
+            m_underBudgetFrameCount = 0;
+            if (m_overBudgetFrameCount >= 3)
+            {
+                if (m_rayBudgetExtraSampleEnabled)
+                {
+                    m_rayBudgetExtraSampleEnabled = false;
+                }
+                else if (m_rayBudgetBouncePenalty < MaxAutomaticBouncePenalty)
+                {
+                    ++m_rayBudgetBouncePenalty;
+                }
+                else if (automaticSecondaryRate && !m_autoSecondaryHalfActive)
+                {
+                    m_autoSecondaryHalfActive = true;
+                }
+                else
+                {
+                    m_rayBudgetBouncePenalty = MaxAutomaticBouncePenalty;
+                }
+                m_overBudgetFrameCount = 0;
+            }
+        }
+        else if (m_gpuFrameMs < static_cast<double>((std::max)(budget.targetGpuMs - 1.5f, 1.0f)))
+        {
+            ++m_underBudgetFrameCount;
+            m_overBudgetFrameCount = 0;
+            if (m_underBudgetFrameCount >= 60)
+            {
+                if (automaticSecondaryRate && m_autoSecondaryHalfActive)
+                {
+                    // Return to full-rate transport as one atomic quality step.
+                    // Bounce/SPP recovery begins only after another 60 stable
+                    // frames, avoiding an immediate oscillation around target.
+                    m_autoSecondaryHalfActive = false;
+                }
+                else if (m_rayBudgetBouncePenalty > 0)
+                {
+                    --m_rayBudgetBouncePenalty;
+                }
+                else
+                {
+                    m_rayBudgetExtraSampleEnabled = true;
+                }
+                m_underBudgetFrameCount = 0;
+            }
+        }
+        else
+        {
+            m_overBudgetFrameCount = 0;
+            m_underBudgetFrameCount = 0;
+        }
+    }
+    updateActiveSecondaryRate();
+    publishControllerState();
+
+    const bool moving = m_cameraMotionAmount > 0.001f;
+    if (moving)
+    {
+        m_giSamplesPerFrame = static_cast<int>(budget.movingSpp);
+        m_maxAdaptiveSamplesPerPixel = m_giSamplesPerFrame;
+        m_maxPathBounces = static_cast<int>(budget.movingBounces);
+        m_rayBudgetState.requestedSpp = budget.movingSpp;
+        m_rayBudgetState.effectiveSpp = static_cast<uint32_t>(m_giSamplesPerFrame);
+        m_rayBudgetState.requestedBounces = budget.movingBounces;
+        m_rayBudgetState.effectiveBounces = static_cast<uint32_t>(m_maxPathBounces);
+        m_rayBudgetState.moving = true;
+        publishControllerState();
+        return;
+    }
+
+    const uint32_t settleFrames = (std::max)(budget.settleFrames, 1u);
+    const bool settled = m_framesSinceCameraMotion >= settleFrames;
+    m_giSamplesPerFrame = static_cast<int>(budget.staticBaseSpp);
+    m_maxAdaptiveSamplesPerPixel = settled && m_rayBudgetExtraSampleEnabled
+        ? static_cast<int>(budget.staticMaxSpp)
+        : m_giSamplesPerFrame;
+
+    int bounceLimit = static_cast<int>(budget.staticBounces);
+    if (!settled)
+    {
+        bounceLimit = m_framesSinceCameraMotion <= settleFrames / 2u
+            ? (std::max)(static_cast<int>(budget.movingBounces) + 1, 3)
+            : static_cast<int>(budget.staticBounces);
+    }
+    m_maxPathBounces = (std::max)(bounceLimit - m_rayBudgetBouncePenalty, static_cast<int>(budget.movingBounces));
+    m_minPathBounces = (std::min)(m_minPathBounces, m_maxPathBounces);
+    m_rayBudgetState.requestedSpp = settled ? budget.staticMaxSpp : budget.staticBaseSpp;
+    m_rayBudgetState.effectiveSpp = static_cast<uint32_t>(m_maxAdaptiveSamplesPerPixel);
+    m_rayBudgetState.requestedBounces = budget.staticBounces;
+    m_rayBudgetState.effectiveBounces = static_cast<uint32_t>(m_maxPathBounces);
+    m_rayBudgetState.moving = false;
+    m_rayBudgetState.overBudgetFrames = m_overBudgetFrameCount;
+    m_rayBudgetState.underBudgetFrames = m_underBudgetFrameCount;
+    m_rayBudgetState.extraSampleQuotaEnabled = m_rayBudgetExtraSampleEnabled;
+}
+
 bool D3D12PathTracingBackend::IsDlssSelected() const
 {
     return m_denoiseBackend == DenoiseBackend::DlssRayReconstruction;
 }
 
+bool D3D12PathTracingBackend::IsNrdSelected() const
+{
+    return m_denoiseBackend == DenoiseBackend::NrdReblur || m_denoiseBackend == DenoiseBackend::NrdRelax;
+}
+
+NrdMethod D3D12PathTracingBackend::SelectedNrdMethod() const
+{
+    return m_denoiseBackend == DenoiseBackend::NrdRelax
+        ? NrdMethod::RelaxDiffuseSpecular
+        : NrdMethod::ReblurDiffuseSpecular;
+}
+
+const char* D3D12PathTracingBackend::ActiveDenoiseBackendName() const
+{
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill ||
+        m_denoiseBackend == DenoiseBackend::Off)
+    {
+        return "off";
+    }
+    if (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction())
+    {
+        return "dlss_rr";
+    }
+    if (IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate())
+    {
+        return DenoiseBackendName(m_denoiseBackend);
+    }
+    return "internal";
+}
+
+const char* D3D12PathTracingBackend::ActiveDenoiseBackendDisplayName() const
+{
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill ||
+        m_denoiseBackend == DenoiseBackend::Off)
+    {
+        return "Off";
+    }
+    if (IsDlssSelected() && m_dlssBackendRuntime.CanEvaluateRayReconstruction())
+    {
+        return "DLSS Ray Reconstruction";
+    }
+    if (IsNrdSelected() && m_nrdBackendRuntime.CanEvaluate())
+    {
+        return DenoiseBackendDisplayName(m_denoiseBackend);
+    }
+    return "Internal";
+}
+
 bool D3D12PathTracingBackend::ShouldRunInternalDenoiser() const
 {
-    if (m_denoiseBackend == DenoiseBackend::Off)
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill ||
+        m_denoiseBackend == DenoiseBackend::Off)
     {
         return false;
     }
@@ -6241,17 +9504,24 @@ bool D3D12PathTracingBackend::ShouldRunInternalDenoiser() const
     {
         return m_denoiserEnabled || m_debugViewMode >= 16;
     }
+    if (IsNrdSelected())
+    {
+        return !m_nrdBackendRuntime.CanEvaluate() && (m_denoiserEnabled || m_debugViewMode >= 16);
+    }
     return !m_dlssBackendRuntime.CanEvaluateRayReconstruction() && (m_denoiserEnabled || m_debugViewMode >= 16);
 }
 
 std::string D3D12PathTracingBackend::BuildDlssStatusJson() const
 {
     const DlssStatus& status = m_dlssBackendRuntime.Status();
+    const bool active =
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        IsDlssSelected() && status.evaluationReady;
     std::ostringstream out;
     out << "{";
     out << "\"compiled\":" << (status.compiled ? "true" : "false") << ",";
     out << "\"selected\":" << (IsDlssSelected() ? "true" : "false") << ",";
-    out << "\"active\":" << (IsDlssSelected() && status.evaluationReady ? "true" : "false") << ",";
+    out << "\"active\":" << (active ? "true" : "false") << ",";
     out << "\"runtimeAvailable\":" << (status.runtimeAvailable ? "true" : "false") << ",";
     out << "\"initialized\":" << (status.initialized ? "true" : "false") << ",";
     out << "\"deviceRegistered\":" << (status.deviceRegistered ? "true" : "false") << ",";
@@ -6264,6 +9534,39 @@ std::string D3D12PathTracingBackend::BuildDlssStatusJson() const
         << ",\"height\":" << (status.recommendedRenderHeight > 0 ? status.recommendedRenderHeight : m_renderHeight) << "},";
     out << "\"outputResolution\":{\"width\":" << m_width << ",\"height\":" << m_height << "},";
     out << "\"runtimePath\":\"" << cld::EscapeJson(WideToUtf8(status.runtimePath)) << "\",";
+    out << "\"lastError\":\"" << cld::EscapeJson(status.lastError) << "\",";
+    out << "\"fallbackReason\":\"" << cld::EscapeJson(status.fallbackReason) << "\"";
+    out << "}";
+    return out.str();
+}
+
+std::string D3D12PathTracingBackend::BuildNrdStatusJson() const
+{
+    const NrdStatus& status = m_nrdBackendRuntime.Status();
+    const bool active =
+        m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        IsNrdSelected() && status.evaluationReady;
+    std::ostringstream out;
+    out << "{";
+    out << "\"compiled\":" << (status.compiled ? "true" : "false") << ",";
+    out << "\"selected\":" << (IsNrdSelected() ? "true" : "false") << ",";
+    out << "\"active\":" << (active ? "true" : "false") << ",";
+    out << "\"headersAvailable\":" << (status.headersAvailable ? "true" : "false") << ",";
+    out << "\"libraryAvailable\":" << (status.libraryAvailable ? "true" : "false") << ",";
+    out << "\"initialized\":" << (status.initialized ? "true" : "false") << ",";
+    out << "\"instanceCreated\":" << (status.instanceCreated ? "true" : "false") << ",";
+    out << "\"evaluationReady\":" << (status.evaluationReady ? "true" : "false") << ",";
+    out << "\"historyResetRequested\":" << (status.historyResetRequested ? "true" : "false") << ",";
+    out << "\"version\":\"" << status.versionMajor << "." << status.versionMinor << "." << status.versionBuild << "\",";
+    out << "\"selectedDenoiser\":\"" << cld::EscapeJson(status.selectedDenoiser) << "\",";
+    out << "\"normalEncoding\":\"" << cld::EscapeJson(status.normalEncoding) << "\",";
+    out << "\"roughnessEncoding\":\"" << cld::EscapeJson(status.roughnessEncoding) << "\",";
+    out << "\"resourceResolution\":{\"width\":" << status.resourceWidth << ",\"height\":" << status.resourceHeight << "},";
+    out << "\"supportedDenoisers\":" << status.supportedDenoiserCount << ",";
+    out << "\"pipelines\":" << status.pipelineCount << ",";
+    out << "\"permanentPoolSize\":" << status.permanentPoolSize << ",";
+    out << "\"transientPoolSize\":" << status.transientPoolSize << ",";
+    out << "\"constantBufferMaxDataSize\":" << status.constantBufferMaxDataSize << ",";
     out << "\"lastError\":\"" << cld::EscapeJson(status.lastError) << "\",";
     out << "\"fallbackReason\":\"" << cld::EscapeJson(status.fallbackReason) << "\"";
     out << "}";
@@ -6290,13 +9593,26 @@ void D3D12PathTracingBackend::UpdateCameraMotionState()
     const float dy = cameraPosition.y - m_previousCameraMotionState.y;
     const float dz = cameraPosition.z - m_previousCameraMotionState.z;
     const float positionDelta = std::sqrt(dx * dx + dy * dy + dz * dz);
-    const float angleDelta = std::abs(yaw - m_previousCameraMotionState.w) + std::abs(pitch - m_previousCameraMotionPitch);
+    const float yawDelta = std::remainder(yaw - m_previousCameraMotionState.w, XM_2PI);
+    const float pitchDelta = pitch - m_previousCameraMotionPitch;
+    const float angleDelta = std::abs(yawDelta) + std::abs(pitchDelta);
     m_cameraMotionAmount = std::clamp(positionDelta * 0.20f + angleDelta * 2.0f, 0.0f, 1.0f);
-
-    if (positionDelta > 5.0f || angleDelta > XMConvertToRadians(30.0f))
+    if (m_cameraMotionAmount > 0.001f)
     {
-        ResetDenoiseHistory();
+        InvalidateHistory(rb::FrameChangeMask::CameraMotion);
     }
+
+    const float sceneDx = m_scene.boundsMax.x - m_scene.boundsMin.x;
+    const float sceneDy = m_scene.boundsMax.y - m_scene.boundsMin.y;
+    const float sceneDz = m_scene.boundsMax.z - m_scene.boundsMin.z;
+    const float sceneDiagonal = std::sqrt(sceneDx * sceneDx + sceneDy * sceneDy + sceneDz * sceneDz);
+    const float cutDistance = (std::max)(sceneDiagonal * 0.25f, 1.0f);
+    if (!m_forcePreserveCameraHistoryOnce &&
+        (positionDelta > cutDistance || angleDelta > XMConvertToRadians(45.0f)))
+    {
+        InvalidateHistory(rb::FrameChangeMask::CameraCut);
+    }
+    m_forcePreserveCameraHistoryOnce = false;
 
     if (m_cameraMotionAmount > 0.001f)
     {
@@ -6304,7 +9620,11 @@ void D3D12PathTracingBackend::UpdateCameraMotionState()
     }
     else
     {
-        m_framesSinceCameraMotion = (std::min)(m_framesSinceCameraMotion + 1u, 4u);
+        // TAA continues admitting the progressively sharper NRD estimate until
+        // its 30-frame REBLUR accumulation has matured. Do not clamp this age at
+        // the shorter ray-budget settle interval.
+        const uint32_t settleLimit = (std::max)(m_qualitySettings.rayBudget.settleFrames + 1u, 32u);
+        m_framesSinceCameraMotion = (std::min)(m_framesSinceCameraMotion + 1u, settleLimit);
     }
 
     m_previousCameraMotionState = XMFLOAT4(cameraPosition.x, cameraPosition.y, cameraPosition.z, yaw);
@@ -6315,10 +9635,13 @@ void D3D12PathTracingBackend::UpdateCameraMotionState()
 bool D3D12PathTracingBackend::HasAccumulationStateChanged()
 {
     XMFLOAT3 cameraPosition = m_camera.GetPosition();
-    XMFLOAT4 cameraAndYaw(cameraPosition.x, cameraPosition.y, cameraPosition.z, m_camera.GetYawRadians() + m_camera.GetPitchRadians());
+    XMFLOAT4 cameraAndYaw(cameraPosition.x, cameraPosition.y, cameraPosition.z, m_camera.GetYawRadians());
+    const float cameraPitch = m_camera.GetPitchRadians();
     XMFLOAT4 lighting(m_lightDirection[0], m_lightDirection[1], m_lightDirection[2], m_lightIntensity + static_cast<float>(m_debugViewMode) + (m_shadowEnabled ? 1.0f : 0.0f) + (m_skyNeeEnabled ? 2.0f : 0.0f));
     XMFLOAT4 giOptions(static_cast<float>(m_giSamplesPerFrame), m_giRadianceClamp, m_giTemporalClampScale, m_giTemporalClampMin);
-    XMFLOAT4 pathOptions(static_cast<float>(m_maxPathBounces), static_cast<float>(m_minPathBounces), static_cast<float>(m_restirCandidateSamples), UsesRestirReuse(m_mode) ? 1.0f : 0.0f);
+    const bool useRestir = m_qualitySettings.qualityProfile != rb::QualityProfile::ReferenceStill &&
+        m_rtxdiAvailable && m_qualitySettings.restirBackend == rb::RestirBackend::Rtxdi && UsesRestirDI(m_mode);
+    XMFLOAT4 pathOptions(static_cast<float>(m_maxPathBounces), static_cast<float>(m_minPathBounces), static_cast<float>(m_restirCandidateSamples), useRestir ? 1.0f : 0.0f);
     XMFLOAT4 restirOptions(m_restirTemporalReuse ? 1.0f : 0.0f, static_cast<float>(m_restirSpatialReusePasses), static_cast<float>(m_restirSpatialRadius), m_restirMClamp);
     const bool combinedRestir = m_mode == PathTracingMode::ReSTIRCombined;
     XMFLOAT4 restirDiOptions(
@@ -6332,10 +9655,17 @@ bool D3D12PathTracingBackend::HasAccumulationStateChanged()
         m_environmentRotation,
         static_cast<float>(m_activeLightCount));
     XMFLOAT4 signalDenoiseOptions(m_splitSignalDenoise ? 1.0f : 0.0f, m_historyClampSigma, m_reactiveThreshold, m_specularHistoryScale);
-    XMFLOAT4 viewOptions(m_exposure, m_gamma, static_cast<float>(m_toneMapper), static_cast<float>(m_materialFocusMode) + static_cast<float>(m_selectedMaterial) * 4.0f);
+    // Editor selection does not change the rendered image in Normal focus mode.
+    // Exclude it from progressive accumulation tracking unless the focus view
+    // actually alters shading.
+    const float materialViewKey = m_materialFocusMode == MaterialFocusMode::Normal
+        ? 0.0f
+        : static_cast<float>(m_materialFocusMode) + static_cast<float>(m_selectedMaterial) * 4.0f;
+    XMFLOAT4 viewOptions(m_exposure, m_gamma, static_cast<float>(m_toneMapper), materialViewKey);
     const bool changed =
         m_resetAccumulationRequested ||
         memcmp(&cameraAndYaw, &m_lastCameraAndYaw, sizeof(XMFLOAT4)) != 0 ||
+        cameraPitch != m_lastCameraPitch ||
         memcmp(&lighting, &m_lastLighting, sizeof(XMFLOAT4)) != 0 ||
         memcmp(&giOptions, &m_lastGiOptions, sizeof(XMFLOAT4)) != 0 ||
         memcmp(&pathOptions, &m_lastPathOptions, sizeof(XMFLOAT4)) != 0 ||
@@ -6345,6 +9675,7 @@ bool D3D12PathTracingBackend::HasAccumulationStateChanged()
         memcmp(&signalDenoiseOptions, &m_lastSignalDenoiseOptions, sizeof(XMFLOAT4)) != 0 ||
         memcmp(&viewOptions, &m_lastViewOptions, sizeof(XMFLOAT4)) != 0;
     m_lastCameraAndYaw = cameraAndYaw;
+    m_lastCameraPitch = cameraPitch;
     m_lastLighting = lighting;
     m_lastGiOptions = giOptions;
     m_lastPathOptions = pathOptions;
@@ -6402,6 +9733,42 @@ ComPtr<ID3D12Resource> D3D12PathTracingBackend::CreateUavBuffer(UINT64 size, D3D
     return resource;
 }
 
+UINT D3D12PathTracingBackend::CurrentSurfaceGuideParity() const
+{
+    return m_frameCounter & 1u;
+}
+
+UINT D3D12PathTracingBackend::LastSubmittedSurfaceGuideParity() const
+{
+    // Artifact capture occurs after OnRender advances frameCounter. Keep the
+    // zero-frame fallback useful for explicit capture initialization paths.
+    return m_frameCounter == 0u ? CurrentSurfaceGuideParity() : ((m_frameCounter - 1u) & 1u);
+}
+
+ID3D12Resource* D3D12PathTracingBackend::SurfaceGuideAovResource(UINT plane, UINT parity) const
+{
+    const bool setB = (parity & 1u) != 0u;
+    switch (plane)
+    {
+    case 0u: return setB ? m_previousDenoiseAov0.Get() : m_denoiseAov0.Get();
+    case 1u: return setB ? m_previousDenoiseAov1.Get() : m_denoiseAov1.Get();
+    case 2u: return setB ? m_previousDenoiseAov2.Get() : m_denoiseAov2.Get();
+    default: return nullptr;
+    }
+}
+
+ID3D12Resource* D3D12PathTracingBackend::SurfaceGuideIdentityResource(UINT parity) const
+{
+    return (parity & 1u) != 0u ? m_previousSurfaceIdentity.Get() : m_surfaceIdentity.Get();
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE D3D12PathTracingBackend::CurrentOutputTableGpuDescriptor() const
+{
+    return GpuDescriptor(CurrentSurfaceGuideParity() == 0u
+        ? static_cast<UINT>(DescriptorOutputUav)
+        : m_alternateOutputTableBase);
+}
+
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12PathTracingBackend::CpuDescriptor(UINT index) const
 {
     return CD3DX12_CPU_DESCRIPTOR_HANDLE(m_descriptorHeap->GetCPUDescriptorHandleForHeapStart(), index, m_descriptorSize);
@@ -6414,6 +9781,11 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12PathTracingBackend::GpuDescriptor(UINT index) c
 
 std::wstring D3D12PathTracingBackend::ShaderFileName() const
 {
+    if (m_qualitySettings.qualityProfile == rb::QualityProfile::ReferenceStill ||
+        !m_rtxdiAvailable || m_qualitySettings.restirBackend != rb::RestirBackend::Rtxdi)
+    {
+        return L"PathTracing.lib.cso";
+    }
     if (m_mode == PathTracingMode::ReSTIR)
     {
         return L"PathTracingReSTIR.lib.cso";
@@ -6427,16 +9799,6 @@ std::wstring D3D12PathTracingBackend::ShaderFileName() const
         return L"PathTracingReSTIRCombined.lib.cso";
     }
     return L"PathTracing.lib.cso";
-}
-
-std::wstring D3D12PathTracingBackend::RestirReuseShaderFileName() const
-{
-    return L"ReSTIRResolve.cso";
-}
-
-std::wstring D3D12PathTracingBackend::RestirDiReuseShaderFileName() const
-{
-    return L"ReSTIRResolveDI.cso";
 }
 
 std::wstring D3D12PathTracingBackend::DenoiseShaderFileName() const

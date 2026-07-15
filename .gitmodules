@@ -16,3 +16,9 @@
 [submodule "ThirdParty/DLSS"]
 	path = ThirdParty/DLSS
 	url = https://github.com/NVIDIA/DLSS.git
+[submodule "ThirdParty/NRD"]
+	path = ThirdParty/NRD
+	url = https://github.com/NVIDIA-RTX/NRD.git
+[submodule "ThirdParty/RTXDI"]
+	path = ThirdParty/RTXDI
+	url = https://github.com/NVIDIA-RTX/RTXDI.git

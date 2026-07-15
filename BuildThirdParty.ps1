@@ -7,6 +7,16 @@ param(
     [Parameter(Mandatory = $true)][string]$AssimpZlibName,
     [Parameter(Mandatory = $true)][string]$DirectXTexProject,
     [Parameter(Mandatory = $true)][string]$DirectXTexLibDir,
+    [string]$NrdRoot = "",
+    [string]$NrdBuildRoot = "",
+    [string]$NrdLibDir = "",
+    [string]$NrdLibName = "NRD.lib",
+    [string]$EnableNRD = "0",
+    [string]$RtxdiRuntimeRoot = "",
+    [string]$RtxdiBuildRoot = "",
+    [string]$RtxdiLibDir = "",
+    [string]$RtxdiLibName = "Rtxdi.lib",
+    [string]$EnableRTXDI = "0",
     [Parameter(Mandatory = $true)][string]$MSBuildPath,
     [Parameter(Mandatory = $true)][string]$Configuration,
     [string]$VisualStudioVersion = ''
@@ -155,6 +165,84 @@ Invoke-WithMutex -Name "Local\D3D12LookDevPT-Assimp-$Configuration" -Body {
         else {
             Copy-FirstMatch -Directory $AssimpLibDir -Patterns @('assimp-vc*-mt.lib', 'assimp*.lib') -DestinationName $AssimpLibName
             Copy-FirstMatch -Directory $AssimpZlibDir -Patterns @('zlibstatic.lib', 'zlib*.lib') -DestinationName $AssimpZlibName
+        }
+    }
+}
+
+$buildNrd = $EnableNRD -eq "1" -or $EnableNRD -ieq "true"
+if ($buildNrd) {
+    Invoke-WithMutex -Name "Local\D3D12LookDevPT-NRD-$Configuration" -Body {
+        if (!$NrdRoot -or !(Test-Path -LiteralPath (Join-Path $NrdRoot 'Include\NRD.h') -PathType Leaf)) {
+            throw "NRD is enabled, but ThirdParty\NRD\Include\NRD.h was not found. Run git submodule update --init --recursive or build with /p:EnableNRD=false."
+        }
+        if (!$NrdBuildRoot -or !$NrdLibDir) {
+            throw "NRD build paths were not provided."
+        }
+
+        $nrdLib = Join-Path $NrdLibDir $NrdLibName
+        $cachePath = Join-Path $NrdBuildRoot 'CMakeCache.txt'
+        if (!(Test-Path -LiteralPath $cachePath)) {
+            New-Item -ItemType Directory -Force -Path $NrdBuildRoot | Out-Null
+            New-Item -ItemType Directory -Force -Path $NrdLibDir | Out-Null
+            cmake -S $NrdRoot -B $NrdBuildRoot @cmakeGeneratorArgs `
+                -DNRD_STATIC_LIBRARY=ON `
+                -DNRD_NRI=OFF `
+                -DNRD_EMBEDS_DXIL_SHADERS=ON `
+                -DNRD_EMBEDS_DXBC_SHADERS=OFF `
+                -DNRD_EMBEDS_SPIRV_SHADERS=OFF `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$NrdLibDir" `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG="$NrdLibDir" `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE="$NrdLibDir"
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+
+        if (!(Test-Path -LiteralPath $nrdLib -PathType Leaf)) {
+            cmake --build $NrdBuildRoot --config $Configuration --target NRD --parallel
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+    }
+}
+
+$buildRtxdi = $EnableRTXDI -eq "1" -or $EnableRTXDI -ieq "true"
+if ($buildRtxdi) {
+    Invoke-WithMutex -Name "Local\D3D12LookDevPT-RTXDI-$Configuration" -Body {
+        $rtxdiHeader = Join-Path $RtxdiRuntimeRoot 'Include\Rtxdi\RtxdiParameters.h'
+        $rtxdiSource = Join-Path $RtxdiRuntimeRoot 'Source\ReSTIRDI.cpp'
+        $rtxdiCmake = Join-Path $RtxdiRuntimeRoot 'CMakeLists.txt'
+        if (!$RtxdiRuntimeRoot -or !(Test-Path -LiteralPath $rtxdiHeader -PathType Leaf) -or
+            !(Test-Path -LiteralPath $rtxdiSource -PathType Leaf) -or !(Test-Path -LiteralPath $rtxdiCmake -PathType Leaf)) {
+            throw "RTXDI build was enabled without the pinned v3.0.0 runtime sources under ThirdParty\RTXDI\Libraries\Rtxdi."
+        }
+        if (!$RtxdiBuildRoot -or !$RtxdiLibDir) {
+            throw "RTXDI build paths were not provided."
+        }
+
+        $rtxdiLib = Join-Path $RtxdiLibDir $RtxdiLibName
+        $cachePath = Join-Path $RtxdiBuildRoot 'CMakeCache.txt'
+        if ((Test-Path -LiteralPath $cachePath) -and !(Test-CMakeCacheMatchesSource -CachePath $cachePath -SourceRoot $RtxdiRuntimeRoot)) {
+            throw "RTXDI CMake cache points to a different source tree. Remove '$RtxdiBuildRoot' and rebuild."
+        }
+        if (!(Test-Path -LiteralPath $cachePath)) {
+            New-Item -ItemType Directory -Force -Path $RtxdiBuildRoot | Out-Null
+            New-Item -ItemType Directory -Force -Path $RtxdiLibDir | Out-Null
+            cmake -S $RtxdiRuntimeRoot -B $RtxdiBuildRoot @cmakeGeneratorArgs -Wno-dev `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$RtxdiLibDir" `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG="$RtxdiLibDir" `
+                -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE="$RtxdiLibDir"
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+
+        if (!(Test-Path -LiteralPath $rtxdiLib -PathType Leaf)) {
+            cmake --build $RtxdiBuildRoot --config $Configuration --target Rtxdi --parallel
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
         }
     }
 }

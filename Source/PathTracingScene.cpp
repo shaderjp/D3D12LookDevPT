@@ -8,8 +8,10 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 
@@ -151,8 +153,13 @@ namespace
         lights.push_back(light);
     }
 
-    void NormalizeLightCdf(std::vector<Bistro::RtLight>& lights)
+    void BuildLightAliasTable(std::vector<Bistro::RtLight>& lights)
     {
+        if (lights.size() > 0xffffu)
+        {
+            throw std::runtime_error("Light alias table exceeds its 16-bit index encoding.");
+        }
+
         std::vector<float> weights(lights.size());
         float totalWeight = 0.0f;
         for (size_t i = 0; i < lights.size(); ++i)
@@ -169,13 +176,67 @@ namespace
             return;
         }
 
-        float cumulative = 0.0f;
+        std::vector<float> scaled(lights.size());
+        std::vector<size_t> smallBuckets;
+        std::vector<size_t> largeBuckets;
+        smallBuckets.reserve(lights.size());
+        largeBuckets.reserve(lights.size());
         for (size_t i = 0; i < lights.size(); ++i)
         {
-            cumulative += weights[i] / totalWeight;
-            lights[i].radianceCdf.w = (std::min)(cumulative, 1.0f);
+            const float selectionProbability = weights[i] / totalWeight;
+            lights[i].radianceCdf.w = selectionProbability;
+            scaled[i] = selectionProbability * static_cast<float>(lights.size());
+            (scaled[i] < 1.0f ? smallBuckets : largeBuckets).push_back(i);
         }
-        lights.back().radianceCdf.w = 1.0f;
+
+        std::vector<float> acceptProbability(lights.size(), 1.0f);
+        std::vector<uint32_t> aliasIndex(lights.size());
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            aliasIndex[i] = static_cast<uint32_t>(i);
+        }
+        while (!smallBuckets.empty() && !largeBuckets.empty())
+        {
+            const size_t smallIndex = smallBuckets.back();
+            smallBuckets.pop_back();
+            const size_t largeIndex = largeBuckets.back();
+            largeBuckets.pop_back();
+            acceptProbability[smallIndex] = std::clamp(scaled[smallIndex], 0.0f, 1.0f);
+            aliasIndex[smallIndex] = static_cast<uint32_t>(largeIndex);
+            scaled[largeIndex] = (scaled[largeIndex] + scaled[smallIndex]) - 1.0f;
+            (scaled[largeIndex] < 1.0f ? smallBuckets : largeBuckets).push_back(largeIndex);
+        }
+
+        std::vector<uint32_t> quantizedThreshold(lights.size(), 0xffffu);
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            uint32_t threshold = static_cast<uint32_t>(std::lround(acceptProbability[i] * 65535.0f));
+            if (weights[i] > 0.0f && threshold == 0u)
+            {
+                // A positive-weight light must retain a representable direct
+                // branch after packing the Walker threshold to 16 bits.
+                threshold = 1u;
+            }
+            quantizedThreshold[i] = threshold;
+            const uint32_t packedAlias = (threshold << 16u) | (aliasIndex[i] & 0xffffu);
+            lights[i].edge1.w = std::bit_cast<float>(packedAlias);
+        }
+
+        // Store the PDF induced by the quantized table, not the pre-quantized
+        // target. The shader therefore divides by the exact distribution it
+        // actually samples and keeps light/BSDF MIS unbiased.
+        std::vector<float> realizedProbability(lights.size(), 0.0f);
+        const float bucketProbability = 1.0f / static_cast<float>(lights.size());
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            const float accept = static_cast<float>(quantizedThreshold[i]) / 65535.0f;
+            realizedProbability[i] += bucketProbability * accept;
+            realizedProbability[aliasIndex[i]] += bucketProbability * (1.0f - accept);
+        }
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            lights[i].radianceCdf.w = realizedProbability[i];
+        }
     }
 
     void ProcessNode(const aiScene* aiScene, const aiNode* node, const XMMATRIX& parentTransform, Bistro::Scene& scene)
@@ -441,8 +502,9 @@ namespace Bistro
         std::vector<RtLight> emissiveCandidates;
         emissiveCandidates.reserve(1024);
 
-        for (const DrawItem& draw : scene.draws)
+        for (uint32_t geometryIndex = 0; geometryIndex < static_cast<uint32_t>(scene.draws.size()); ++geometryIndex)
         {
+            const DrawItem& draw = scene.draws[geometryIndex];
             if (draw.materialIndex >= scene.materials.size())
             {
                 continue;
@@ -456,10 +518,13 @@ namespace Bistro
                 continue;
             }
 
+            // This is an importance estimate only. Shading evaluates the real
+            // emissive texture at the sampled barycentric UV on the GPU.
+            const float emissiveStrength = (std::max)(material.emissiveFactor.w, 0.0f);
             const XMFLOAT3 radiance(
-                (std::max)(material.emissiveFactor.x, hasEmissiveTexture ? 0.35f : 0.0f),
-                (std::max)(material.emissiveFactor.y, hasEmissiveTexture ? 0.35f : 0.0f),
-                (std::max)(material.emissiveFactor.z, hasEmissiveTexture ? 0.35f : 0.0f));
+                (std::max)(material.emissiveFactor.x, hasEmissiveTexture ? 0.35f : 0.0f) * emissiveStrength,
+                (std::max)(material.emissiveFactor.y, hasEmissiveTexture ? 0.35f : 0.0f) * emissiveStrength,
+                (std::max)(material.emissiveFactor.z, hasEmissiveTexture ? 0.35f : 0.0f) * emissiveStrength);
 
             for (uint32_t i = 0; i + 2 < draw.indexCount; i += 3)
             {
@@ -487,6 +552,7 @@ namespace Bistro
                 light.edge0Type = XMFLOAT4(edge0.x, edge0.y, edge0.z, 0.0f);
                 light.edge1 = XMFLOAT4(edge1.x, edge1.y, edge1.z, 0.0f);
                 light.radianceCdf = XMFLOAT4(radiance.x, radiance.y, radiance.z, 0.0f);
+                light.meshIdentity = XMUINT4(geometryIndex, i / 3u, draw.materialIndex, 1u);
                 emissiveCandidates.push_back(light);
             }
         }
@@ -518,7 +584,7 @@ namespace Bistro
         PushRectLight(result.lights, XMFLOAT3(center.x, scene.boundsMin.y + extent.y * 0.48f, center.z), XMFLOAT3(extent.x * 0.08f, 0.0f, 0.0f), XMFLOAT3(0.0f, 0.0f, extent.z * 0.08f), XMFLOAT3(1.0f, 0.82f, 0.55f));
         result.proceduralAreaCount = 3;
 
-        NormalizeLightCdf(result.lights);
+        BuildLightAliasTable(result.lights);
         result.activeLightCount = static_cast<uint32_t>(result.lights.size());
         if (result.lights.empty())
         {

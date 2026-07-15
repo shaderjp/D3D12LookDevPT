@@ -6,15 +6,13 @@ Japanese documentation: [MCP サーバー](mcp.ja.md)
 
 ## MCP-Driven Workflow Example
 
-The screenshots below show a typical local workflow: an MCP-capable client issues natural-language camera and denoise requests, and D3D12LookDevPT applies them through `lookdevpt.set_camera`, `lookdevpt.set_denoise`, and `lookdevpt.get_state`.
+The screenshot below shows the renderer side of a typical local workflow: an MCP-capable client issues camera, quality, or denoise requests, and D3D12LookDevPT applies them through its validated action layer.
 
 ![D3D12LookDevPT running the MCP server with recent local requests](../images/screenshot005-mcp-server-runtime.png)
 
 The viewport above is the renderer with the MCP server running, recent local JSON-RPC requests listed, and the bearer token area redacted. Do not commit real MCP tokens in screenshots or project files.
 
-![Codex issuing MCP camera and denoise requests](../images/screenshot003.png)
-
-The client can validate settings first, apply mutation tools, then read state back to confirm that the renderer accepted the same values.
+The client should validate settings first, apply mutation tools, then read state back to confirm that the renderer accepted the same values. Treat the live schema returned by `tools/list` or `lookdevpt://actions/schema`—and the examples below—as authoritative for the current build.
 
 ## Availability And Security
 
@@ -26,6 +24,7 @@ The client can validate settings first, apply mutation tools, then read state ba
 - Authentication: `Authorization: Bearer <token>` is required
 - Session: `initialize` returns `MCP-Session-Id`; all later requests must send it
 - Server-Sent Events: not implemented; `GET /mcp` returns `405 Method Not Allowed`
+- Maximum HTTP request body: 16 MiB
 
 The bearer token and MCP settings are stored in:
 
@@ -62,6 +61,19 @@ Access modes:
 - `allow_mutations`: mutation tools execute without UI approval.
 
 The mutation queue is processed on the main thread and has a limit of 16 queued requests. Mutations never touch D3D12 or ImGui state directly from the HTTP server thread.
+
+`capture_viewport` is a read operation, but it is still queued on the renderer thread because it performs a GPU readback. `capture_debug_pack` temporarily changes the debug view and invalidates its related temporal history, so it requires mutation access (and approval in `confirm_mutations` mode). Its `restoreView` option defaults to `true`.
+
+## Snapshot Cadence And Freshness
+
+MCP reads use mutex-protected snapshots rather than walking renderer or scene data on the HTTP thread. Snapshot work is disabled while the server is stopped. Starting the server forces an initial snapshot; while it is running:
+
+- `state` is refreshed about every 33 ms (30 Hz).
+- `stats` and `diagnostics` are refreshed about every 100 ms (10 Hz).
+- `materials`, `project`, `scene/summary`, material variants, and presets are rebuilt only when their scene/project/catalog revisions change.
+- Debug-view, render-mode, and action-schema resources are generated from fixed metadata on demand.
+
+A read immediately following a mutation can therefore normally trail the renderer by one refresh interval. If a client must verify a value, read `get_state` again after that interval while the renderer is advancing frames. Mutation, validation, and capture operations are serialized through the main-thread queue; ordinary snapshot reads do not block renderer state mutation.
 
 ## VS Code Configuration
 
@@ -169,19 +181,19 @@ Invoke-WebRequest -Uri $endpoint -Method Delete -Headers $sessionHeaders
 
 Read tools:
 
-- `lookdevpt.get_stats`: returns adapter, DXR tier, resolution, scene counts, accumulated samples, active mode, reservoir count, denoiser status, and MCP queue state.
-- `lookdevpt.get_state`: returns scene path, project path, camera, lighting, path tracing, ReSTIR, denoise, and view state.
+- `lookdevpt.get_stats`: returns adapter, DXR tier, resolution, aggregate GPU timing, scene counts, history/resource-memory status, active secondary shading rate, denoiser status, and MCP queue state.
+- `lookdevpt.get_state`: returns scene/project paths, quality and ray-budget settings, camera, lighting, path tracing, ReSTIR/RTXDI status, denoise, frame-history revisions, and view state.
 - `lookdevpt.list_materials`: returns material names, usage counts, editable PBR factors, and texture slot state.
 - `lookdevpt.list_debug_views`: returns debug view ids, labels, and keys.
 - `lookdevpt.list_render_modes`: returns render mode labels and action values.
 - `lookdevpt.get_diagnostics`: returns scene/project/capture/MCP diagnostics.
 - `lookdevpt.capture_viewport`: captures the current final/debug viewport as PNG and returns an inline `image/png` plus `lookdevpt://captures/latest.png`.
-- `lookdevpt.capture_debug_pack`: captures up to eight debug views and returns resource links for each PNG.
 
-Validation:
+Validation and capture workflow tools:
 
 - `lookdevpt.validate_action`: accepts `{ "method": "...", "params": { ... } }` and runs the same action path with `validateOnly=true`.
-- `lookdevpt.run_actions`: validates and applies multiple action-layer calls as one MCP request. Validation failure prevents all mutation.
+- `lookdevpt.run_actions`: validates and applies up to 16 action-layer calls as one MCP request. Validation failure prevents all mutation. Application is ordered but not rollback-transactional if a later runtime operation fails.
+- `lookdevpt.capture_debug_pack`: captures up to eight debug views and returns resource links for each PNG. It is treated as a mutation because it changes debug-view/history state while capturing.
 
 Mutation tools:
 
@@ -207,6 +219,7 @@ Mutation tools:
 - `lookdevpt.set_color_management`
 - `lookdevpt.set_lighting`
 - `lookdevpt.set_path_tracing`
+- `lookdevpt.set_quality`
 - `lookdevpt.set_restir`
 - `lookdevpt.set_denoise`
 - `lookdevpt.set_view`
@@ -244,6 +257,26 @@ Prompts:
 - `lookdevpt.tune_denoise`: propose and apply stable denoise settings through validation.
 - `lookdevpt.setup_camera_shot`: fit/refine a camera shot using scene bounds and state.
 - `lookdevpt.capture_debug_review`: capture a debug pack and summarize visible issues.
+
+## State, Stats, And Benchmark Metrics
+
+Important `get_state` fields added for the stability/performance pipeline are:
+
+- `quality`: the stored/requested `qualityProfile`, `restirBackend`, `secondaryShadingRate`, complete `rayBudget`, `finalTaa`, `sharpenStrength`, and `referenceSpp` policy object. Profile- and availability-dependent results are reported separately by `finalTaaActive`, `restir.effective`, and `denoise.activeBackend`.
+- `finalTaaActive`: whether the selected profile and available pipeline are actually running Final TAA.
+- `pathTracing.requestedSecondaryShadingRate`, `activeSecondaryRate`, and `autoSecondaryHalfActive`: requested policy versus the currently active secondary rate.
+- `restir.requestedBackend`, `effective`, and `rtxdiStatus`: requested RTXDI path, compiled/runtime availability, active DI/GI state, and fallback reason.
+- `frameState`: frame/sample counters, change mask, valid history-domain mask, camera-cut flag, and independent scene/geometry/material/light/HDRI/backend/profile revisions.
+
+Important `get_stats` groups are:
+
+- `gpuTiming`: last completed aggregate pipeline, Path Trace, ReSTIR reuse, denoise, copy, and UI timings, together with validity and completion serial.
+- `historyDomains`: valid history mask and the last change mask.
+- `resourceMemory`: frame/history bytes and MiB, the 512 MiB budget, budget status, and active allocation profile.
+- `secondaryShading`: requested/effective rate, active ratio, automatic half-rate state, additional-sample quota, bounce penalty, and over/under-budget counters.
+- `denoiser` and `mcp`: effective backend/history status and server queue state.
+
+The benchmark CSV/JSON artifacts contain the heavier per-phase metrics—ReSTIR candidate/temporal/spatial/shade/publish, denoise prepare/core/composite, Final TAA, quality counters, history publish, detailed CPU stages, estimated ray budgets, and history/contribution diagnostics. `get_stats` intentionally remains a lower-cost aggregate snapshot. In a `performance` benchmark, full-screen quality counters are disabled; use a `quality` or `combined` run when those counters are required.
 
 Example resource read:
 
@@ -286,11 +319,18 @@ Set camera:
     "arguments": {
       "position": [-14.7075, 7.99065, -11.7407],
       "yaw": 0.456,
-      "pitch": -0.144733
+      "pitch": -0.144733,
+      "historyMode": "auto"
     }
   }
 }
 ```
+
+`historyMode` controls only this camera mutation:
+
+- `auto` (default): preserve and reproject history for ordinary motion, but classify a large teleport/turn as a camera cut.
+- `preserve`: force reprojection even when the automatic cut threshold would be exceeded. Use only when the previous and new views are intentionally continuous.
+- `reset`: mark an explicit camera cut and reject temporal history for the new frame.
 
 Load Bistro:
 
@@ -302,7 +342,7 @@ Load Bistro:
   "params": {
     "name": "lookdevpt.set_scene",
     "arguments": {
-      "scenePath": "D:\\Git\\D3D12LookDevPT\\Bistro_v5_2\\BistroExterior.fbx"
+      "scenePath": "C:\\Projects\\D3D12LookDevPT\\Bistro_v5_2\\BistroExterior.fbx"
     }
   }
 }
@@ -327,6 +367,38 @@ Set ReSTIR GI + DI:
 }
 ```
 
+Set the interactive quality profile and automatic secondary shading budget:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "method": "tools/call",
+  "params": {
+    "name": "lookdevpt.set_quality",
+    "arguments": {
+      "qualityProfile": "interactive_game",
+      "restirBackend": "rtxdi",
+      "secondaryShadingRate": "auto",
+      "rayBudget": {
+        "movingSpp": 1,
+        "movingBounces": 2,
+        "staticBaseSpp": 1,
+        "staticMaxSpp": 2,
+        "staticBounces": 4,
+        "settleFrames": 8,
+        "targetGpuMs": 14.5
+      },
+      "finalTaa": true,
+      "sharpenStrength": 0.15,
+      "referenceSpp": 4096
+    }
+  }
+}
+```
+
+`secondaryShadingRate` accepts `auto`, `full`, or `adaptive_half`. `auto` spends the additional-sample quota and then reduces bounce depth before enabling half-rate secondary shading after sustained budget overruns; recovery occurs only after a sustained under-budget period. `adaptive_half` forces the interactive secondary path to half rate, while `full` disables it. Sharp Preview and Reference Still always resolve this field to `full`. Partial `set_quality` calls preserve unspecified values, but changing profiles applies that profile's renderer/denoiser defaults and resets the affected histories.
+
 Set the interactive denoise preset:
 
 ```json
@@ -339,9 +411,26 @@ Set the interactive denoise preset:
     "arguments": {
       "preset": "interactive_stable",
       "temporalStability": true,
-      "jitterMode": "stable16",
+      "jitterMode": "stable32",
       "movingJitterScale": 0.25,
       "resetHistory": true
+    }
+  }
+}
+```
+
+Select NRD REBLUR. When the NRD SDK and D3D12 evaluation resources are available, this becomes the active backend; otherwise the renderer safely falls back to the internal denoiser. Inspect `denoise.activeBackend` and `denoise.nrd.fallbackReason` from `lookdevpt.get_state` for the effective path. More setup notes are in [Optional NVIDIA NRD Backend](nrd.md).
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "method": "tools/call",
+  "params": {
+    "name": "lookdevpt.set_denoise",
+    "arguments": {
+      "backend": "nrd_reblur",
+      "resetNrd": true
     }
   }
 }
@@ -352,7 +441,7 @@ Select DLSS Ray Reconstruction when available. Unsupported machines keep the sel
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 15,
+  "id": 16,
   "method": "tools/call",
   "params": {
     "name": "lookdevpt.set_denoise",
@@ -370,7 +459,7 @@ Set material factors:
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 16,
+  "id": 17,
   "method": "tools/call",
   "params": {
     "name": "lookdevpt.set_material",
@@ -539,7 +628,7 @@ Save a project without a dialog:
   "params": {
     "name": "lookdevpt.save_project_as",
     "arguments": {
-      "path": "D:\\Git\\D3D12LookDevPT\\projects\\bistro.lookdevpt.json"
+      "path": "C:\\Projects\\D3D12LookDevPT\\projects\\bistro.lookdevpt.json"
     }
   }
 }
@@ -555,6 +644,8 @@ Save a project without a dialog:
 - `405 Method Not Allowed` on `GET`: expected; this server does not implement SSE.
 - Mutation request hangs in `confirm_mutations`: approve or reject it in the ImGui `MCP Server` panel before the request timeout.
 - `MCP mutation queue is full`: wait for pending requests to finish, approve/reject pending mutations, or restart the server.
+- A state/stat read appears stale after a successful mutation: wait 33 ms for state or 100 ms for stats/diagnostics, then read again.
+- `capture_debug_pack` is rejected in `read_only` or waits in `confirm_mutations`: the tool temporarily changes debug-view/history state and therefore requires mutation access/approval.
 - `lookdevpt://captures/latest.png` fails: call `lookdevpt.capture_viewport` once before reading the resource.
 
 ## References

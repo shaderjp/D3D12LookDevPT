@@ -7,6 +7,8 @@ param(
     [string]$Platform = "x64",
     [switch]$CheckAssets,
     [switch]$CheckDLSS,
+    [switch]$CheckNRD,
+    [switch]$CheckRTXDI,
     [switch]$Json
 )
 
@@ -81,6 +83,30 @@ function Test-Directory {
     }
 }
 
+function Test-AnyFile {
+    param(
+        [string[]]$RelativePaths,
+        [string]$Check,
+        [string]$Fix,
+        [switch]$WarnOnly
+    )
+
+    foreach ($relativePath in $RelativePaths) {
+        $path = Join-Path $Root $relativePath
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Add-Result -Status "OK" -Check $Check -Message "$relativePath found."
+            return
+        }
+    }
+
+    $message = "$($RelativePaths -join ' or ') is missing."
+    if ($WarnOnly) {
+        Add-Result -Status "WARN" -Check $Check -Message $message -Fix $Fix
+    } else {
+        Add-Result -Status "FAIL" -Check $Check -Message $message -Fix $Fix
+    }
+}
+
 function Find-MSBuild {
     $command = Get-Command msbuild.exe -ErrorAction SilentlyContinue
     if ($command) {
@@ -134,6 +160,40 @@ Test-File -RelativePath "ThirdParty/DLSS/include/nvsdk_ngx.h" -Check "Optional D
 Test-File -RelativePath "ThirdParty/DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll" -Check "Optional DLSS SR runtime" -Fix "Initialize ThirdParty/DLSS or build with /p:EnableDLSS=false." -WarnOnly:(!$CheckDLSS)
 Test-File -RelativePath "ThirdParty/DLSS/lib/Windows_x86_64/rel/nvngx_dlssd.dll" -Check "Optional DLSS-RR runtime" -Fix "Initialize ThirdParty/DLSS or build with /p:EnableDLSS=false." -WarnOnly:(!$CheckDLSS)
 Test-File -RelativePath "ThirdParty/Streamline/bin/x64/sl.interposer.dll" -Check "Optional Streamline runtime" -Fix "Download/build Streamline runtime and place sl.interposer.dll under ThirdParty/Streamline/bin/x64 or Bin/x64/<Config>/Streamline. Build with /p:EnableDLSS=false to skip DLSS." -WarnOnly:(!$CheckDLSS)
+Test-File -RelativePath "ThirdParty/NRD/Include/NRD.h" -Check "Optional NRD submodule" -Fix $submoduleFix -WarnOnly:(!$CheckNRD)
+Test-AnyFile -RelativePaths @(
+    "ThirdParty/NRD/Build/v143/$Platform/$Configuration/Lib/NRD.lib",
+    "ThirdParty/NRD/Build/v145/$Platform/$Configuration/Lib/NRD.lib"
+) -Check "Optional NRD static library" -Fix "Build once with EnableNRD=true, or build with /p:EnableNRD=false to skip NRD." -WarnOnly:(!$CheckNRD)
+Test-File -RelativePath "ThirdParty/RTXDI/Libraries/Rtxdi/Include/Rtxdi/RtxdiParameters.h" -Check "Optional RTXDI v3 runtime headers" -Fix $submoduleFix -WarnOnly:(!$CheckRTXDI)
+Test-File -RelativePath "ThirdParty/RTXDI/Libraries/Rtxdi/Source/ReSTIRDI.cpp" -Check "Optional RTXDI v3 runtime sources" -Fix $submoduleFix -WarnOnly:(!$CheckRTXDI)
+
+$rtxdiRoot = Join-Path $Root "ThirdParty\RTXDI"
+$expectedRtxdiCommit = "274141af082050c9d0ad6e01a2e591d0d66b7955"
+$expectedRtxdiRuntimeCommit = "a14e079c727ed8c4fd3173bd2aea8244c9d9f6d6"
+if ($git -and (Test-Path -LiteralPath $rtxdiRoot -PathType Container)) {
+    $gitPath = $git.Source
+    $actualRtxdiCommit = [string](& $gitPath -C $rtxdiRoot rev-parse HEAD 2>$null | Select-Object -First 1)
+    $actualRtxdiCommit = $actualRtxdiCommit.Trim()
+    if ($actualRtxdiCommit -ieq $expectedRtxdiCommit) {
+        Add-Result -Status "OK" -Check "RTXDI pinned revision" -Message "RTXDI v3.0.0 commit $expectedRtxdiCommit is checked out."
+    } else {
+        $status = if ($CheckRTXDI) { "FAIL" } else { "WARN" }
+        Add-Result -Status $status -Check "RTXDI pinned revision" -Message "RTXDI is not at the pinned v3.0.0 commit." -Fix "Run: git submodule update --init --recursive ThirdParty/RTXDI"
+    }
+
+    $rtxdiRuntimeRoot = Join-Path $rtxdiRoot "Libraries\Rtxdi"
+    if (Test-Path -LiteralPath $rtxdiRuntimeRoot -PathType Container) {
+        $actualRtxdiRuntimeCommit = [string](& $gitPath -C $rtxdiRuntimeRoot rev-parse HEAD 2>$null | Select-Object -First 1)
+        $actualRtxdiRuntimeCommit = $actualRtxdiRuntimeCommit.Trim()
+        if ($actualRtxdiRuntimeCommit -ieq $expectedRtxdiRuntimeCommit) {
+            Add-Result -Status "OK" -Check "RTXDI runtime pinned revision" -Message "RTXDI runtime commit $expectedRtxdiRuntimeCommit is checked out."
+        } else {
+            $status = if ($CheckRTXDI) { "FAIL" } else { "WARN" }
+            Add-Result -Status $status -Check "RTXDI runtime pinned revision" -Message "RTXDI Libraries/Rtxdi is not at the revision recorded by v3.0.0." -Fix "Run: git submodule update --init --recursive ThirdParty/RTXDI"
+        }
+    }
+}
 
 $nugetRoot = $env:NuGetPackageRoot
 if (-not $nugetRoot) {
@@ -171,6 +231,14 @@ if (-not $CheckDLSS) {
     Add-Result -Status "WARN" -Check "DLSS strict check" -Message "DLSS runtime checks were warning-only." -Fix "Run with -CheckDLSS to fail when optional DLSS files are missing."
 }
 
+if (-not $CheckNRD) {
+    Add-Result -Status "WARN" -Check "NRD strict check" -Message "NRD checks were warning-only." -Fix "Run with -CheckNRD to fail when optional NRD files are missing."
+}
+
+if (-not $CheckRTXDI) {
+    Add-Result -Status "WARN" -Check "RTXDI strict check" -Message "RTXDI checks were warning-only." -Fix "Run with -CheckRTXDI to fail when the pinned optional RTXDI SDK is missing or mismatched."
+}
+
 $failCount = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
 $warnCount = @($results | Where-Object { $_.Status -eq "WARN" }).Count
 
@@ -180,6 +248,8 @@ if ($Json) {
         Configuration = $Configuration
         Platform = $Platform
         CheckDLSS = [bool]$CheckDLSS
+        CheckNRD = [bool]$CheckNRD
+        CheckRTXDI = [bool]$CheckRTXDI
         Failures = $failCount
         Warnings = $warnCount
         Results = $results

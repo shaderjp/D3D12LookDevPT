@@ -1,18 +1,27 @@
 #pragma once
 
 #include "DXSample.h"
+#include "BenchmarkHarness.h"
 #include "DlssBackend.h"
 #include "FpsCamera.h"
 #include "McpDispatcher.h"
 #include "McpServer.h"
+#include "NrdBackend.h"
 #include "PathTracingScene.h"
+#include "QualitySettingsJson.h"
+#include "RenderStabilityTypes.h"
+#include "RtxdiBackend.h"
 #include "SceneImporter.h"
 #include "SimpleJson.h"
 
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 
 using namespace DirectX;
@@ -38,6 +47,9 @@ public:
     void OnKeyDown(UINT8 key) override;
     void OnWindowMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void ParseCommandLineArgs(_In_reads_(argc) WCHAR* argv[], int argc) override;
+    const rb::FrameState& GetFrameState() const noexcept { return m_frameState; }
+    const rb::RayBudgetState& GetRayBudgetState() const noexcept { return m_rayBudgetState; }
+    float GetActiveSecondaryShadingRate() const noexcept { return m_activeSecondaryShadingRate; }
 
     enum class NoisePreset
     {
@@ -48,7 +60,7 @@ public:
 
     enum class JitterMode
     {
-        Stable16,
+        Stable32,
         Halton,
         Off,
     };
@@ -56,6 +68,8 @@ public:
     enum class DenoiseBackend
     {
         Internal,
+        NrdReblur,
+        NrdRelax,
         DlssRayReconstruction,
         Off,
     };
@@ -75,9 +89,32 @@ public:
     };
 
 private:
-    static const UINT FrameCount = 2;
+    static const UINT FrameCount = 3;
     static const UINT TextureSlotCount = Bistro::TextureSlotCount;
     static const UINT DenoiseAtrousPipelineCount = 5;
+    // Keep every full-screen/temporal stage on its own timestamp boundary.
+    // Besides making PIX captures easier to correlate, this prevents quality
+    // diagnostics and history publication from being charged to the denoiser.
+    static const UINT GpuTimestampCount = 15;
+
+    enum GpuTimestamp : UINT
+    {
+        GpuTimestampFrameBegin = 0,
+        GpuTimestampAfterPathTrace,
+        GpuTimestampAfterRestirCandidate,
+        GpuTimestampAfterRestirTemporal,
+        GpuTimestampAfterRestirSpatial,
+        GpuTimestampAfterRestirShade,
+        GpuTimestampAfterRestirPublish,
+        GpuTimestampAfterDenoisePrepare,
+        GpuTimestampAfterDenoiseCore,
+        GpuTimestampAfterDenoiseComposite,
+        GpuTimestampAfterFinalTaa,
+        GpuTimestampAfterQualityCounters,
+        GpuTimestampAfterHistoryPublish,
+        GpuTimestampAfterCopy,
+        GpuTimestampFrameEnd,
+    };
 
     enum DescriptorSlot : UINT
     {
@@ -104,6 +141,26 @@ private:
         DescriptorSignalResidualUav,
         DescriptorDenoisePingUav,
         DescriptorDenoisePongUav,
+        DescriptorNrdMotionUav,
+        DescriptorNrdNormalRoughnessUav,
+        DescriptorNrdViewZUav,
+        DescriptorNrdDiffRadianceHitDistanceUav,
+        DescriptorNrdSpecRadianceHitDistanceUav,
+        DescriptorNrdDiffDenoisedUav,
+        DescriptorNrdSpecDenoisedUav,
+        DescriptorReconstructionHistoryRadianceBUav,
+        DescriptorReconstructionHistoryMomentsBUav,
+        DescriptorReconstructionHistoryLengthBUav,
+        DescriptorPostDenoiseHdrUav,
+        DescriptorTaaHistoryAUav,
+        DescriptorTaaHistoryBUav,
+        DescriptorNrdDiffuseConfidenceUav,
+        DescriptorNrdSpecularConfidenceUav,
+        DescriptorSurfaceIdentityUav,
+        DescriptorPreviousSurfaceIdentityUav,
+        DescriptorFinalResolvedHdrUav,
+        DescriptorQualityCounterUav,
+        DescriptorQualityContributionUav,
         DescriptorVertexBuffer,
         DescriptorIndexBuffer,
         DescriptorGeometryBuffer,
@@ -111,6 +168,17 @@ private:
         DescriptorLightBuffer,
         DescriptorTextureBase
     };
+
+    // u0..u42 form one complete shader-visible output table. A second fixed
+    // copy lives after the scene/texture descriptors and swaps only the
+    // SurfaceGuide current/previous bindings for odd frames.
+    static constexpr UINT OutputTableDescriptorCount = DescriptorVertexBuffer;
+    static_assert(DescriptorDenoiseAov0Uav == 5u && DescriptorDenoiseAov2Uav == 7u,
+        "SurfaceGuide current UAV ABI changed.");
+    static_assert(DescriptorPreviousDenoiseAov0Uav == 11u && DescriptorPreviousDenoiseAov2Uav == 13u,
+        "SurfaceGuide previous UAV ABI changed.");
+    static_assert(DescriptorSurfaceIdentityUav == 38u && DescriptorPreviousSurfaceIdentityUav == 39u,
+        "SurfaceGuide identity UAV ABI changed.");
 
     enum RootParameter : UINT
     {
@@ -131,6 +199,17 @@ private:
         SaveProjectAs,
     };
 
+    // UI edits are deferred until the next update tick. Ordering is deliberate:
+    // coalescing requests keeps the most expansive refresh, while material and
+    // texture edits avoid rebuilding stable frame/history and DXR resources.
+    enum class PendingGpuResourceRefresh : std::uint8_t
+    {
+        None,
+        MaterialData,
+        MaterialTextures,
+        FullScene,
+    };
+
     struct SceneConstantBuffer
     {
         XMFLOAT4X4 inverseViewProjection;
@@ -146,7 +225,7 @@ private:
         XMFLOAT4 skyGroundColor;
         XMFLOAT4 skyOptions;
         XMFLOAT4 rayOptions;
-        XMFLOAT4 frameOptions;
+        XMUINT4 frameOptions;
         XMFLOAT4 giOptions;
         XMFLOAT4 pathOptions;
         XMFLOAT4 restirOptions;
@@ -166,7 +245,20 @@ private:
         XMFLOAT4 stabilityOptions;
         XMFLOAT4 viewOptions;
         XMFLOAT4 materialFocusOptions;
+        // x=camera ray cone spread, y=active secondary shading rate
+        // (1.0 full, 0.5 adaptive half), z=quality diagnostics enabled.
+        XMFLOAT4 performanceOptions;
+        // x=NRD Composite + Final HDR TAA fusion for this submitted frame.
+        XMFLOAT4 postProcessOptions;
     };
+
+    static_assert(sizeof(SceneConstantBuffer) == 704, "SceneConstants C++/HLSL ABI size changed.");
+    static_assert(offsetof(SceneConstantBuffer, inverseViewProjection) == 0, "SceneConstants ABI mismatch.");
+    static_assert(offsetof(SceneConstantBuffer, previousViewProjection) == 128, "SceneConstants ABI mismatch.");
+    static_assert(offsetof(SceneConstantBuffer, cameraPosition) == 192, "SceneConstants ABI mismatch.");
+    static_assert(offsetof(SceneConstantBuffer, materialFocusOptions) == 656, "SceneConstants ABI mismatch.");
+    static_assert(offsetof(SceneConstantBuffer, performanceOptions) == 672, "SceneConstants ABI mismatch.");
+    static_assert(offsetof(SceneConstantBuffer, postProcessOptions) == 688, "SceneConstants ABI mismatch.");
 
     struct GpuTexture
     {
@@ -231,24 +323,68 @@ private:
         uint64_t triangleCount = 0;
     };
 
+    struct FrameContext
+    {
+        ComPtr<ID3D12CommandAllocator> commandAllocator;
+        ComPtr<ID3D12Resource> sceneConstantBuffer;
+        ComPtr<ID3D12Resource> gpuTimestampReadback;
+        ComPtr<ID3D12Resource> qualityCounterReadback;
+        UINT8* mappedSceneConstants = nullptr;
+        UINT64 fenceValue = 0;
+        UINT64 submissionSerial = 0;
+        bool gpuTimingPending = false;
+        bool qualityCountersPending = false;
+        bool benchmarkMetricsPending = false;
+        std::uint32_t benchmarkFrameIndex = 0;
+        lookdevpt::benchmark::MetricValues benchmarkMetrics;
+    };
+
+    struct GpuTimingSample
+    {
+        bool valid = false;
+        double pipelineMs = -1.0;
+        double pathTraceMs = -1.0;
+        double restirMs = -1.0;
+        double restirCandidateMs = -1.0;
+        double restirTemporalMs = -1.0;
+        double restirSpatialMs = -1.0;
+        double restirShadeMs = -1.0;
+        double restirPublishMs = -1.0;
+        double denoiseMs = -1.0;
+        double denoisePrepareMs = -1.0;
+        double denoiseCoreMs = -1.0;
+        double denoiseCompositeMs = -1.0;
+        double finalTaaMs = -1.0;
+        double qualityCountersMs = -1.0;
+        double historyPublishMs = -1.0;
+        double copyMs = -1.0;
+        double uiMs = -1.0;
+    };
+
     CD3DX12_VIEWPORT m_viewport;
     CD3DX12_RECT m_scissorRect;
     ComPtr<IDXGISwapChain3> m_swapChain;
     ComPtr<ID3D12Device5> m_device;
     ComPtr<ID3D12GraphicsCommandList4> m_commandList;
-    ComPtr<ID3D12CommandAllocator> m_commandAllocator;
     ComPtr<ID3D12CommandQueue> m_commandQueue;
+    std::array<FrameContext, FrameCount> m_frameContexts;
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
     ComPtr<ID3D12DescriptorHeap> m_descriptorHeap;
     ComPtr<ID3D12DescriptorHeap> m_imguiDescriptorHeap;
     ComPtr<ID3D12RootSignature> m_globalRootSignature;
     ComPtr<ID3D12StateObject> m_stateObject;
     ComPtr<ID3D12StateObjectProperties> m_stateObjectProperties;
-    ComPtr<ID3D12PipelineState> m_restirReusePipeline;
-    ComPtr<ID3D12PipelineState> m_restirDiReusePipeline;
+    // RTXDI DI is a two-dispatch graph: candidate+temporal Pass A and
+    // spatial+visibility+shade Pass B.
+    ComPtr<ID3D12PipelineState> m_rtxdiDiCandidatePipeline;
+    ComPtr<ID3D12PipelineState> m_rtxdiDiSpatialPipeline;
     ComPtr<ID3D12PipelineState> m_denoiseTemporalPipeline;
     std::array<ComPtr<ID3D12PipelineState>, DenoiseAtrousPipelineCount> m_denoiseAtrousPipelines;
     ComPtr<ID3D12PipelineState> m_denoiseCompositePipeline;
+    ComPtr<ID3D12PipelineState> m_nrdPreparePipeline;
+    ComPtr<ID3D12PipelineState> m_nrdCompositePipeline;
+    ComPtr<ID3D12PipelineState> m_finalTaaPipeline;
+    ComPtr<ID3D12PipelineState> m_qualityCounterPipeline;
     ComPtr<ID3D12Resource> m_renderTargets[FrameCount];
     ComPtr<ID3D12Resource> m_PathtracingOutput;
     ComPtr<ID3D12Resource> m_accumulationOutput;
@@ -258,9 +394,16 @@ private:
     ComPtr<ID3D12Resource> m_reconstructionHistoryRadiance;
     ComPtr<ID3D12Resource> m_reconstructionHistoryMoments;
     ComPtr<ID3D12Resource> m_reconstructionHistoryLength;
+    ComPtr<ID3D12Resource> m_reconstructionHistoryRadianceB;
+    ComPtr<ID3D12Resource> m_reconstructionHistoryMomentsB;
+    ComPtr<ID3D12Resource> m_reconstructionHistoryLengthB;
     ComPtr<ID3D12Resource> m_previousDenoiseAov0;
     ComPtr<ID3D12Resource> m_previousDenoiseAov1;
     ComPtr<ID3D12Resource> m_previousDenoiseAov2;
+    ComPtr<ID3D12Resource> m_surfaceIdentity;
+    ComPtr<ID3D12Resource> m_previousSurfaceIdentity;
+    // Two physical reservoirs. Current/history alias fixed storage A; spatial
+    // is Pass-A scratch B. This avoids per-frame descriptor mutation/copies.
     ComPtr<ID3D12Resource> m_restirReservoirCurrent;
     ComPtr<ID3D12Resource> m_restirReservoirHistory;
     ComPtr<ID3D12Resource> m_restirReservoirSpatial;
@@ -273,16 +416,59 @@ private:
     ComPtr<ID3D12Resource> m_signalResidual;
     ComPtr<ID3D12Resource> m_denoisePing;
     ComPtr<ID3D12Resource> m_denoisePong;
-    ComPtr<ID3D12Resource> m_sceneConstantBuffer;
-    UINT8* m_mappedSceneConstants = nullptr;
+    ComPtr<ID3D12Resource> m_nrdMotion;
+    ComPtr<ID3D12Resource> m_nrdNormalRoughness;
+    ComPtr<ID3D12Resource> m_nrdViewZ;
+    ComPtr<ID3D12Resource> m_nrdDiffRadianceHitDistance;
+    ComPtr<ID3D12Resource> m_nrdSpecRadianceHitDistance;
+    ComPtr<ID3D12Resource> m_nrdDiffDenoised;
+    ComPtr<ID3D12Resource> m_nrdSpecDenoised;
+    ComPtr<ID3D12Resource> m_postDenoiseHdr;
+    bool m_fuseNrdFinalTaaForFrame = false;
+    ComPtr<ID3D12Resource> m_taaHistoryA;
+    ComPtr<ID3D12Resource> m_taaHistoryB;
+    ComPtr<ID3D12Resource> m_finalResolvedHdr;
+    ComPtr<ID3D12Resource> m_qualityCounterBuffer;
+    ComPtr<ID3D12Resource> m_qualityContribution;
+    ComPtr<ID3D12Resource> m_nrdDiffuseConfidence;
+    ComPtr<ID3D12Resource> m_nrdSpecularConfidence;
+    ComPtr<ID3D12QueryHeap> m_gpuTimestampQueryHeap;
     UINT m_frameIndex = 0;
     UINT m_rtvDescriptorSize = 0;
     UINT m_descriptorSize = 0;
     UINT m_imguiDescriptorSize = 0;
     UINT m_imguiDescriptorCursor = 0;
     UINT m_descriptorCount = 0;
+    UINT m_alternateOutputTableBase = 0;
     UINT m_restirReservoirElementCount = 1;
     UINT64 m_restirReservoirBufferSize = 0;
+    UINT m_qualityCounterTileCountX = 1;
+    UINT m_qualityCounterTileCountY = 1;
+    UINT m_qualityCounterTileCount = 1;
+    UINT64 m_qualityCounterBufferSize = sizeof(lookdevpt::benchmark::QualityCounterTileV1);
+    UINT64 m_frameHistoryResourceBytes = 0;
+    UINT64 m_gpuTimestampFrequency = 0;
+    bool m_gpuTimingSupported = false;
+    bool m_gpuTimingValid = false;
+    double m_gpuFrameMs = 0.0;
+    double m_gpuPathTraceMs = 0.0;
+    double m_gpuRestirMs = 0.0;
+    double m_gpuRestirCandidateMs = 0.0;
+    double m_gpuRestirTemporalMs = 0.0;
+    double m_gpuRestirSpatialMs = 0.0;
+    double m_gpuRestirShadeMs = 0.0;
+    double m_gpuRestirPublishMs = 0.0;
+    double m_gpuDenoiseMs = 0.0;
+    double m_gpuDenoisePrepareMs = 0.0;
+    double m_gpuDenoiseCoreMs = 0.0;
+    double m_gpuDenoiseCompositeMs = 0.0;
+    double m_gpuFinalTaaMs = 0.0;
+    double m_gpuQualityCountersMs = 0.0;
+    double m_gpuHistoryPublishMs = 0.0;
+    double m_gpuCopyMs = 0.0;
+    double m_gpuUiMs = 0.0;
+    UINT64 m_nextSubmissionSerial = 1;
+    UINT64 m_gpuTimingFrameSerial = 0;
 
     PathTracingMode m_mode = PathTracingMode::Pathtracing;
     Bistro::Scene m_scene;
@@ -290,6 +476,7 @@ private:
     std::vector<Bistro::RtMaterial> m_rtMaterials;
     std::vector<GpuTexture> m_textures;
     std::vector<std::array<UINT, Bistro::TextureSlotCount>> m_materialTextureIndices;
+    std::vector<std::array<bool, Bistro::TextureSlotCount>> m_materialTextureExists;
     ComPtr<ID3D12Resource> m_vertexBuffer;
     ComPtr<ID3D12Resource> m_indexBuffer;
     ComPtr<ID3D12Resource> m_geometryBuffer;
@@ -336,6 +523,9 @@ private:
     uint32_t m_frameCounter = 0;
     bool m_freezeAccumulation = false;
     bool m_resetAccumulationRequested = true;
+    rb::FrameState m_frameState;
+    rb::FrameChangeMask m_pendingFrameChanges = rb::FrameChangeMask::None;
+    rb::HistoryDomain m_validHistoryDomains = rb::HistoryDomain::None;
     float m_baseMoveSpeed = 17.0f;
     float m_fastMoveSpeed = 58.2f;
     int m_debugViewMode = 0;
@@ -372,7 +562,7 @@ private:
     float m_specularHistoryScale = 0.45f;
     bool m_realtimeReconstruction = true;
     bool m_cameraJitter = true;
-    JitterMode m_jitterMode = JitterMode::Stable16;
+    JitterMode m_jitterMode = JitterMode::Stable32;
     float m_movingJitterScale = 0.25f;
     int m_reconstructionMaxHistoryFrames = 32;
     float m_temporalAlphaMin = 0.04f;
@@ -404,18 +594,50 @@ private:
         0.0f, 0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f
     };
+    XMFLOAT4X4 m_nrdViewToClip =
+    {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    XMFLOAT4X4 m_nrdViewToClipPrev =
+    {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    XMFLOAT4X4 m_nrdWorldToView =
+    {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    XMFLOAT4X4 m_nrdWorldToViewPrev =
+    {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
     bool m_hasPreviousViewProjection = false;
     XMFLOAT2 m_currentJitter = XMFLOAT2(0.0f, 0.0f);
     XMFLOAT2 m_previousJitter = XMFLOAT2(0.0f, 0.0f);
+    XMFLOAT2 m_nrdCurrentJitterForFrame = XMFLOAT2(0.0f, 0.0f);
+    XMFLOAT2 m_nrdPreviousJitterForFrame = XMFLOAT2(0.0f, 0.0f);
     float m_currentJitterStrength = 1.0f;
     float m_cameraMotionAmount = 0.0f;
     uint32_t m_framesSinceCameraMotion = 0;
     bool m_cameraMotionTrackingInitialized = false;
+    bool m_forcePreserveCameraHistoryOnce = false;
     bool m_denoiseHistoryValid = false;
     bool m_resetDenoiseHistoryRequested = true;
     XMFLOAT4 m_previousCameraMotionState = XMFLOAT4(0, 0, 0, 0);
     float m_previousCameraMotionPitch = 0.0f;
     XMFLOAT4 m_lastCameraAndYaw = XMFLOAT4(0, 0, 0, 0);
+    float m_lastCameraPitch = 0.0f;
     XMFLOAT4 m_lastLighting = XMFLOAT4(0, 0, 0, 0);
     XMFLOAT4 m_lastGiOptions = XMFLOAT4(0, 0, 0, 0);
     XMFLOAT4 m_lastPathOptions = XMFLOAT4(0, 0, 0, 0);
@@ -424,6 +646,15 @@ private:
     XMFLOAT4 m_lastLightSystemOptions = XMFLOAT4(0, 0, 0, 0);
     XMFLOAT4 m_lastSignalDenoiseOptions = XMFLOAT4(0, 0, 0, 0);
     XMFLOAT4 m_lastViewOptions = XMFLOAT4(0, 0, 0, 0);
+    rb::QualitySettings m_qualitySettings;
+    uint32_t m_overBudgetFrameCount = 0;
+    uint32_t m_underBudgetFrameCount = 0;
+    int m_rayBudgetBouncePenalty = 0;
+    bool m_rayBudgetExtraSampleEnabled = true;
+    bool m_autoSecondaryHalfActive = false;
+    float m_activeSecondaryShadingRate = 1.0f;
+    rb::RayBudgetState m_rayBudgetState;
+    bool m_rtxdiAvailable = false;
     std::wstring m_environmentTexturePath;
     UINT m_environmentDescriptorIndex = 0;
     uint32_t m_activeLightCount = 0;
@@ -433,6 +664,8 @@ private:
     std::vector<Bistro::Material> m_sourceMaterials;
     std::vector<std::array<bool, TextureSlotCount>> m_textureOverrideEnabled;
     std::vector<MaterialUsage> m_materialUsage;
+    uint64_t m_sceneSubmittedIndexCount = 0;
+    uint64_t m_scenePrimitiveCount = 0;
     std::vector<MaterialVariant> m_materialVariants;
     std::vector<MaterialPreset> m_materialPresets;
     MaterialSnapshot m_materialCompareA;
@@ -455,10 +688,19 @@ private:
     void LoadPipeline();
     void LoadAssets();
     void CreateGpuResourcesForCurrentScene();
+    void RefreshEditableGpuResources(bool reloadTextures, bool rebuildLights);
+    void RequestGpuResourceRefresh(PendingGpuResourceRefresh refresh);
+    void RebuildLightList();
+    void CreateLightBuffer();
+    void CreateMaterialBuffer();
     bool LoadScenePath(const std::wstring& path, std::string& diagnostics);
     bool LoadEnvironmentPath(const std::wstring& path, std::string& diagnostics);
     bool SaveProjectToDisk(const std::wstring& path);
     bool LoadProjectFromDisk(const std::wstring& path, std::string& diagnostics);
+    void LoadStartupSettings();
+    void ApplyStartupSettings();
+    bool SaveStartupSettingsToDisk();
+    bool DeleteStartupSettings();
     bool ApplyAction(const std::string& method, const cld::JsonValue& params, std::string& diagnostics, bool validateOnly);
     mcp::ToolResult CallMcpTool(const std::string& name, const cld::JsonValue& arguments, int timeoutMs) override;
     mcp::ResourceResult ReadMcpResource(const std::string& uri) override;
@@ -476,6 +718,35 @@ private:
     mcp::ToolResult SubmitMcpActionTool(const std::string& toolName, const std::string& actionMethod, const cld::JsonValue& params, bool validateOnly, int timeoutMs);
     mcp::ToolResult MakeMcpJsonToolResult(bool ok, const std::string& text, const std::string& structuredJson) const;
     bool CaptureViewportPng(std::string& base64Png, std::string& diagnostics);
+    bool CaptureViewportPng(
+        std::string& base64Png,
+        std::string& diagnostics,
+        const std::filesystem::path& outputPath,
+        lookdevpt::benchmark::ArtifactStatistics* statistics = nullptr);
+    bool CaptureTextureArtifact(
+        ID3D12Resource* texture,
+        const std::filesystem::path& outputPath,
+        bool radianceHdr,
+        std::string& diagnostics,
+        lookdevpt::benchmark::ArtifactStatistics* statistics = nullptr);
+    bool SaveBenchmarkArtifactSet(
+        const std::filesystem::path& relativeDirectory,
+        const std::filesystem::path& ldrFileName,
+        const std::filesystem::path& hdrFileName,
+        lookdevpt::benchmark::ArtifactPhase phase,
+        std::uint32_t frameIndex,
+        bool includeAovs,
+        std::string& diagnostics);
+    bool SaveBenchmarkArtifacts(std::string& diagnostics);
+    bool SaveBenchmarkFrameArtifacts(std::uint32_t frameIndex, std::string& diagnostics);
+    void StageBenchmarkFrameForSubmission(
+        UINT frameContextIndex,
+        UINT64 submissionSerial,
+        double cpuFrameMs,
+        double cpuFenceWaitMs);
+    void CompleteBenchmarkFrame(FrameContext& frameContext, const GpuTimingSample& timing);
+    void DrainCompletedBenchmarkMetrics();
+    void FinalizeBenchmarkRun();
     bool RenderPathTracingOutputForCapture(std::string& diagnostics);
     uint64_t StoreMcpCapture(std::string base64Png, int debugView, const std::string& label);
     bool FindMcpCapture(uint64_t id, std::string& base64Png, std::string& label) const;
@@ -499,7 +770,19 @@ private:
     void DispatchRays();
     void RunRestirReusePass();
     void RunDenoisePass();
+    bool RunNrdDenoisePass();
+    void RunFinalTaaPass();
+    bool ShouldFuseNrdFinalTaa() const;
+    void RunQualityCounterPass();
+    void SealSurfaceGuideFrame();
     void CopyOutputToBackBuffer();
+    void CreateGpuTimingResources();
+    void BeginGpuTimingFrame();
+    void WriteGpuTimestamp(GpuTimestamp timestamp);
+    void ResolveGpuTimingQueries();
+    void ReadbackGpuTimingQueries(UINT frameIndex);
+    void WaitForFrameContext(UINT frameIndex);
+    UINT64 SignalFrameAndAdvance();
     void WaitForPreviousFrame();
     void UpdateConstantBuffer(float deltaSeconds);
     void InitializeImGui();
@@ -512,14 +795,23 @@ private:
     void ResetAccumulation();
     void ResetDenoiseHistory();
     void ResetRenderingHistory();
+    void InvalidateHistory(rb::FrameChangeMask changes);
+    void InvalidateHistoryDomains(rb::HistoryDomain domains, rb::FrameChangeMask changes);
     void ApplyNoisePreset(NoisePreset preset);
     bool ShouldRunInternalDenoiser() const;
     bool IsDlssSelected() const;
+    bool IsNrdSelected() const;
+    NrdMethod SelectedNrdMethod() const;
+    const char* ActiveDenoiseBackendName() const;
+    const char* ActiveDenoiseBackendDisplayName() const;
     std::string BuildDlssStatusJson() const;
+    std::string BuildNrdStatusJson() const;
     void InitializeMaterialLookDevState(bool clearVariants);
     void RebuildMaterialUsage();
     int ResolveMaterialIndex(const cld::JsonValue& params) const;
     MaterialSnapshot CaptureMaterialSnapshot(int materialIndex) const;
+    static bool RequiresMaterialTextureReload(const MaterialSnapshot& before, const MaterialSnapshot& after);
+    static bool RequiresMaterialBlasRebuild(const MaterialSnapshot& before, const MaterialSnapshot& after);
     void ApplyMaterialSnapshot(int materialIndex, const MaterialSnapshot& snapshot, bool useSnapshotTextureFlags);
     void ResetMaterialToSource(int materialIndex);
     bool ValidateMaterialTexturePath(const std::wstring& path, std::string& diagnostics) const;
@@ -532,16 +824,27 @@ private:
     std::string BuildMaterialVariantsJson() const;
     std::string BuildMaterialPresetsJson() const;
     void UpdateCameraMotionState();
+    void UpdateRayBudget();
+    void ApplyQualitySettingsToRenderer();
     bool HasAccumulationStateChanged();
-    UINT CreateTextureResource(const std::wstring& path, bool srgb, const uint8_t fallback[4], std::map<std::wstring, UINT>& cache);
+    UINT CreateTextureResource(
+        const std::wstring& path,
+        bool srgb,
+        const uint8_t fallback[4],
+        std::map<std::wstring, UINT>& cache,
+        float alphaCoverageCutoff = -1.0f,
+        bool environmentRadiance = false);
     ComPtr<ID3D12Resource> CreateDefaultBuffer(const void* data, UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES finalState, const wchar_t* name);
     ComPtr<ID3D12Resource> CreateUploadBuffer(const void* data, UINT64 size, const wchar_t* name);
     ComPtr<ID3D12Resource> CreateUavBuffer(UINT64 size, D3D12_RESOURCE_STATES initialState, const wchar_t* name);
+    UINT CurrentSurfaceGuideParity() const;
+    UINT LastSubmittedSurfaceGuideParity() const;
+    ID3D12Resource* SurfaceGuideAovResource(UINT plane, UINT parity) const;
+    ID3D12Resource* SurfaceGuideIdentityResource(UINT parity) const;
+    D3D12_GPU_DESCRIPTOR_HANDLE CurrentOutputTableGpuDescriptor() const;
     D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(UINT index) const;
     D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(UINT index) const;
     std::wstring ShaderFileName() const;
-    std::wstring RestirReuseShaderFileName() const;
-    std::wstring RestirDiReuseShaderFileName() const;
     std::wstring DenoiseShaderFileName() const;
     UINT MaxTraceRecursionDepth() const;
     void CreateRenderTargetViews();
@@ -553,29 +856,38 @@ private:
     rb::SceneImporter m_sceneImporter;
     std::wstring m_scenePath;
     std::wstring m_projectPath;
+    std::wstring m_startupSettingsPath;
+    std::wstring m_startupProjectPath;
     std::wstring m_startupScenePath;
     std::wstring m_startupEnvironmentPath;
     std::string m_startupMcpToken;
     UINT m_startupMcpPort = 0;
     mcp::AccessMode m_startupMcpAccessMode = mcp::AccessMode::ConfirmMutations;
     bool m_startupMcpServer = false;
+    bool m_hasStartupSettingsPath = false;
+    bool m_hasCommandLineProjectPath = false;
+    bool m_hasCommandLineScenePath = false;
+    bool m_hasCommandLineEnvironmentPath = false;
     bool m_hasStartupMcpAccessMode = false;
     std::wstring m_pendingProjectPath;
     std::wstring m_pendingScenePath;
     std::wstring m_pendingEnvironmentPath;
     std::string m_sceneDiagnostics = "Using built-in preview scene.";
     std::string m_projectDiagnostics;
+    std::string m_startupDiagnostics;
     PendingFileDialog m_pendingFileDialog = PendingFileDialog::None;
     UINT m_pendingResizeWidth = 0;
     UINT m_pendingResizeHeight = 0;
     UINT m_renderWidth = 0;
     UINT m_renderHeight = 0;
-    bool m_pendingGpuResourceRefresh = false;
+    PendingGpuResourceRefresh m_pendingGpuResourceRefresh = PendingGpuResourceRefresh::None;
     bool m_resizePending = false;
     bool m_minimized = false;
     bool m_projectDirty = false;
     std::wstring m_adapterDescription = L"Unknown";
     DlssBackend m_dlssBackendRuntime;
+    NrdBackend m_nrdBackendRuntime;
+    RtxdiBackendRuntime m_rtxdiBackendRuntime;
     mcp::ServerSettings m_mcpSettings;
     mutable std::mutex m_mcpSettingsMutex;
     mcp::Server m_mcpServer;
@@ -589,6 +901,13 @@ private:
     std::string m_mcpSceneSummaryJson = "{}";
     std::string m_mcpMaterialVariantsJson = "{}";
     std::string m_mcpMaterialPresetsJson = "{}";
+    std::chrono::steady_clock::time_point m_mcpNextStateSnapshot{};
+    std::chrono::steady_clock::time_point m_mcpNextStatsSnapshot{};
+    rb::FrameRevisions m_mcpSnapshotRevisions{};
+    uint64_t m_mcpMaterialCatalogRevision = 0;
+    uint64_t m_mcpSnapshotMaterialCatalogRevision = 0;
+    bool m_mcpSnapshotProjectDirty = false;
+    bool m_mcpStaticSnapshotsValid = false;
     std::string m_mcpLatestCaptureBase64;
     std::string m_mcpLastCaptureDiagnostics = "No capture has been requested.";
     struct McpCapture
@@ -600,6 +919,24 @@ private:
     };
     std::deque<McpCapture> m_mcpCaptures;
     uint64_t m_nextMcpCaptureId = 1;
+    lookdevpt::benchmark::Options m_benchmarkOptions;
+    std::unique_ptr<lookdevpt::benchmark::Harness> m_benchmarkHarness;
+    lookdevpt::benchmark::FramePlan m_benchmarkFramePlan;
+    std::chrono::steady_clock::time_point m_benchmarkCpuFrameStart;
+    double m_benchmarkCpuFenceWaitMs = 0.0;
+    double m_benchmarkCpuUpdateMs = 0.0;
+    double m_benchmarkCpuMcpMs = 0.0;
+    double m_benchmarkCpuUiMs = 0.0;
+    double m_benchmarkCpuCommandRecordingMs = 0.0;
+    double m_benchmarkCpuPresentMs = 0.0;
+    double m_benchmarkCpuNrdRecordingMs = 0.0;
+    std::string m_benchmarkDiagnostics;
+    uint32_t m_benchmarkFrameIndex = 0;
+    uint32_t m_benchmarkRecordedFrameCount = 0;
+    std::map<uint32_t, lookdevpt::benchmark::MetricValues> m_completedBenchmarkMetrics;
+    uint32_t m_samplingSeed = 0;
+    bool m_benchmarkCommandLineValid = true;
+    bool m_benchmarkFinished = false;
     int m_displayResolutionPreset = 1;
     std::string m_mcpUiDiagnostics;
 };

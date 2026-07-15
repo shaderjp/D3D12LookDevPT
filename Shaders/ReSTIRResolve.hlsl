@@ -4,412 +4,909 @@
 #define VK_BINDING(binding, set)
 #endif
 
-struct SceneConstants
+#ifndef D3D12LOOKDEVPT_WITH_RTXDI
+#define D3D12LOOKDEVPT_WITH_RTXDI 0
+#endif
+
+#if D3D12LOOKDEVPT_WITH_RTXDI
+
+// This bridge intentionally uses the official RTXDI reservoir implementation
+// while keeping scene/light evaluation in the renderer's native ABI. A packed
+// DI reservoir contains only light/sample identity, target PDF, weight sum, M,
+// visibility and age -- never an RGB average.
+#include "PathTracingSceneConstants.hlsli"
+
+struct MeshVertex
 {
-    row_major float4x4 inverseViewProjection;
-    row_major float4x4 viewProjection;
-    row_major float4x4 previousViewProjection;
-    float4 cameraPosition;
-    float4 lightDirection;
-    float4 lightColor;
-    float4 debugOptions;
-    float4 skyColor;
-    float4 skyHorizonColor;
-    float4 skyZenithColor;
-    float4 skyGroundColor;
-    float4 skyOptions;
-    float4 rayOptions;
-    float4 frameOptions;
-    float4 giOptions;
-    float4 pathOptions;
-    float4 restirOptions;
-    float4 restirDiOptions;
-    float4 lightOptions;
-    float4 environmentOptions;
-    float4 denoiseOptions;
-    float4 denoiseOptions2;
-    float4 jitterOptions;
-    float4 reconstructionOptions;
-    float4 validationOptions;
-    float4 atrousOptions;
-    float4 adaptiveOptions;
-    float4 restirStabilityOptions;
-    float4 signalDenoiseOptions;
-    float4 denoisePassOptions;
-    float4 stabilityOptions;
-    float4 viewOptions;
-    float4 materialFocusOptions;
+    float3 position;
+    float3 normal;
+    float4 tangent;
+    float2 texcoord;
 };
 
-struct RestirReservoir
+struct RtMaterial
 {
-    float4 radianceWeight;
-    float4 meta;
+    float4 baseColorFactor;
+    float4 emissiveFactor;
+    uint textureBaseIndex;
+    uint alphaMasked;
+    float alphaCutoff;
+    float normalStrength;
+    float roughnessFactor;
+    float metallicFactor;
+    float occlusionStrength;
+    uint materialFeatures;
 };
 
-VK_BINDING(3, 0) ConstantBuffer<SceneConstants> g_scene : register(b0, space0);
-VK_BINDING(9, 0) RWStructuredBuffer<RestirReservoir> g_restirCurrent : register(u2, space0);
-VK_BINDING(10, 0) RWStructuredBuffer<RestirReservoir> g_restirHistory : register(u3, space0);
-VK_BINDING(11, 0) RWStructuredBuffer<RestirReservoir> g_restirSpatial : register(u4, space0);
-VK_BINDING(13, 0) RWTexture2D<float4> g_denoiseAov0 : register(u5, space0);
-VK_BINDING(14, 0) RWTexture2D<float4> g_denoiseAov1 : register(u6, space0);
-VK_BINDING(15, 0) RWTexture2D<float4> g_denoiseAov2 : register(u7, space0);
-VK_BINDING(19, 0) RWTexture2D<float4> g_previousDenoiseAov0 : register(u11, space0);
-VK_BINDING(20, 0) RWTexture2D<float4> g_previousDenoiseAov1 : register(u12, space0);
-VK_BINDING(21, 0) RWTexture2D<float4> g_previousDenoiseAov2 : register(u13, space0);
-VK_BINDING(22, 0) RWStructuredBuffer<RestirReservoir> g_restirDiCurrent : register(u14, space0);
-VK_BINDING(23, 0) RWStructuredBuffer<RestirReservoir> g_restirDiHistory : register(u15, space0);
-VK_BINDING(24, 0) RWStructuredBuffer<RestirReservoir> g_restirDiSpatial : register(u16, space0);
-VK_BINDING(25, 0) RWTexture2D<float4> g_signalCurrentRadiance : register(u17, space0);
+static const uint MaterialFeatureBaseColorTexture = 1u << 1;
+static const uint MaterialFeatureEmissiveTexture = 1u << 6;
 
-uint Hash(uint value)
+bool HasMaterialFeature(RtMaterial material, uint feature)
 {
-    value ^= value >> 16;
-    value *= 2246822519u;
-    value ^= value >> 13;
-    value *= 3266489917u;
-    value ^= value >> 16;
-    return value;
+    return (material.materialFeatures & feature) != 0u;
 }
 
-float Random01(inout uint state)
+struct RtGeometryRecord
 {
-    state = Hash(state);
-    return (float)(state & 0x00ffffffu) / 16777216.0f;
-}
+    uint indexOffset;
+    uint indexCount;
+    int baseVertex;
+    uint materialIndex;
+};
+
+struct RtLight
+{
+    float4 positionArea;
+    float4 edge0Type;
+    float4 edge1;
+    float4 radianceCdf;
+    uint4 meshIdentity;
+};
+
+#include <Rtxdi/DI/Reservoir.hlsli>
+
+VK_BINDING(0, 0) RaytracingAccelerationStructure g_sceneAs : register(t0, space0);
+VK_BINDING(1, 0) RWTexture2D<float4> g_output : register(u0, space0);
+VK_BINDING(2, 0) RWTexture2D<float4> g_accumulation : register(u1, space0);
+VK_BINDING(3, 0) RWStructuredBuffer<RTXDI_PackedDIReservoir> g_restirCurrent : register(u2, space0);
+VK_BINDING(4, 0) RWStructuredBuffer<RTXDI_PackedDIReservoir> g_restirHistory : register(u3, space0);
+VK_BINDING(5, 0) RWStructuredBuffer<RTXDI_PackedDIReservoir> g_restirSpatial : register(u4, space0);
+VK_BINDING(6, 0) RWTexture2D<float4> g_denoiseAov0 : register(u5, space0);
+VK_BINDING(7, 0) RWTexture2D<float4> g_denoiseAov1 : register(u6, space0);
+VK_BINDING(8, 0) RWTexture2D<float4> g_denoiseAov2 : register(u7, space0);
+VK_BINDING(9, 0) RWTexture2D<float4> g_previousDenoiseAov0 : register(u11, space0);
+VK_BINDING(10, 0) RWTexture2D<float4> g_previousDenoiseAov1 : register(u12, space0);
+VK_BINDING(11, 0) RWTexture2D<float4> g_previousDenoiseAov2 : register(u13, space0);
+VK_BINDING(12, 0) RWTexture2D<float4> g_signalCurrentRadiance : register(u17, space0);
+VK_BINDING(13, 0) RWTexture2D<float4> g_signalDiffuse : register(u18, space0);
+VK_BINDING(14, 0) RWTexture2D<float4> g_signalSpecular : register(u19, space0);
+VK_BINDING(15, 0) RWTexture2D<float4> g_signalResidual : register(u20, space0);
+VK_BINDING(16, 0) RWTexture2D<float4> g_postDenoiseHdr : register(u33, space0);
+VK_BINDING(17, 0) RWTexture2D<uint> g_surfaceIdentity : register(u38, space0);
+VK_BINDING(18, 0) RWTexture2D<uint> g_previousSurfaceIdentity : register(u39, space0);
+VK_BINDING(19, 0) ConstantBuffer<SceneConstants> g_scene : register(b0, space0);
+VK_BINDING(20, 0) StructuredBuffer<MeshVertex> g_vertices : register(t1, space0);
+VK_BINDING(21, 0) StructuredBuffer<uint> g_indices : register(t2, space0);
+VK_BINDING(22, 0) StructuredBuffer<RtGeometryRecord> g_geometries : register(t3, space0);
+VK_BINDING(23, 0) StructuredBuffer<RtMaterial> g_materials : register(t4, space0);
+VK_BINDING(24, 0) StructuredBuffer<RtLight> g_lights : register(t5, space0);
+VK_BINDING(25, 0) SamplerState g_linearSampler : register(s0, space0);
+#include "PathTracingQualityCounters.hlsli"
+VK_BINDING(0, 1) Texture2D g_textures[] : register(t0, space1);
+
+#define RTXDI_LIGHT_RESERVOIR_BUFFER g_restirCurrent
+#include <Rtxdi/DI/ReservoirStorage.hlsli>
+#include "PathTracingSampling.hlsli"
+
+static const float PI = 3.14159265359f;
+static const uint TextureSlotBaseColor = 0u;
+static const uint TextureSlotEmissive = 5u;
+// Path dimensions currently occupy [0, 177]. Keep the reservoir dimensions in
+// a disjoint fixed range so every pixel/frame/use has a reproducible sequence.
+static const uint RtxdiDimensionCandidateBase = 256u; // four dimensions per candidate
+static const uint RtxdiDimensionTemporalCoin = 288u;
+static const uint RtxdiDimensionSpatialRotation = 289u;
+static const uint RtxdiDimensionSpatialCoinBase = 304u; // up to sixteen neighbors
+
+struct DiSurface
+{
+    float3 worldPosition;
+    float3 normal;
+    float3 baseColor;
+    float roughness;
+    float metallic;
+    float viewZ;
+    float rayConeWidth;
+    float rayConeSpread;
+    uint identity;
+    bool valid;
+};
+
+struct DiLightEvaluation
+{
+    float3 diffuse;
+    float3 specular;
+    float3 direction;
+    float distance;
+    float targetPdf;
+    float sourcePdf;
+    bool valid;
+};
 
 float Luminance(float3 color)
 {
     return dot(color, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-uint PixelIndex(uint2 pixel, uint2 dimensions)
+uint2 RenderDimensions()
 {
-    return pixel.y * dimensions.x + pixel.x;
+    return max((uint2)round(g_scene.rayOptions.zw), uint2(1u, 1u));
 }
 
-float3 DecodeNormal(float4 aov)
+RTXDI_ReservoirBufferParameters ReservoirParameters()
 {
-    float3 encoded = aov.xyz * 2.0f - 1.0f;
-    return dot(encoded, encoded) > 0.0001f ? normalize(encoded) : float3(0.0f, 1.0f, 0.0f);
+    uint2 dimensions = RenderDimensions();
+    uint blockRows = (dimensions.x + RTXDI_RESERVOIR_BLOCK_SIZE - 1u) / RTXDI_RESERVOIR_BLOCK_SIZE;
+    uint blockColumns = (dimensions.y + RTXDI_RESERVOIR_BLOCK_SIZE - 1u) / RTXDI_RESERVOIR_BLOCK_SIZE;
+    RTXDI_ReservoirBufferParameters parameters;
+    parameters.reservoirBlockRowPitch = blockRows * RTXDI_RESERVOIR_BLOCK_SIZE * RTXDI_RESERVOIR_BLOCK_SIZE;
+    parameters.reservoirArrayPitch = parameters.reservoirBlockRowPitch * blockColumns;
+    parameters.pad1 = 0u;
+    parameters.pad2 = 0u;
+    return parameters;
 }
 
-bool IsInside(int2 pixel, uint2 dimensions)
+uint ReservoirPointer(uint2 pixel)
 {
-    return pixel.x >= 0 && pixel.y >= 0 && pixel.x < (int)dimensions.x && pixel.y < (int)dimensions.y;
+    return RTXDI_ReservoirPositionToPointer(ReservoirParameters(), pixel, 0u);
 }
 
-uint SampleRotation8x8(uint2 pixel, uint frame)
+RTXDI_DIReservoir LoadCurrentReservoir(uint2 pixel)
 {
-    static const uint table[64] =
+    return RTXDI_UnpackDIReservoir(g_restirCurrent[ReservoirPointer(pixel)]);
+}
+
+RTXDI_DIReservoir LoadHistoryReservoir(uint2 pixel)
+{
+    return RTXDI_UnpackDIReservoir(g_restirHistory[ReservoirPointer(pixel)]);
+}
+
+RTXDI_DIReservoir LoadSpatialReservoir(uint2 pixel)
+{
+    return RTXDI_UnpackDIReservoir(g_restirSpatial[ReservoirPointer(pixel)]);
+}
+
+void StoreCurrentReservoir(uint2 pixel, RTXDI_DIReservoir reservoir)
+{
+    g_restirCurrent[ReservoirPointer(pixel)] = RTXDI_PackDIReservoir(reservoir);
+}
+
+void StoreSpatialReservoir(uint2 pixel, RTXDI_DIReservoir reservoir)
+{
+    g_restirSpatial[ReservoirPointer(pixel)] = RTXDI_PackDIReservoir(reservoir);
+}
+
+void ClampReservoirM(inout RTXDI_DIReservoir reservoir, float maxM)
+{
+    maxM = max(maxM, 1.0f);
+    if (reservoir.M > maxM)
     {
-        0u, 32u, 8u, 40u, 2u, 34u, 10u, 42u,
-        48u, 16u, 56u, 24u, 50u, 18u, 58u, 26u,
-        12u, 44u, 4u, 36u, 14u, 46u, 6u, 38u,
-        60u, 28u, 52u, 20u, 62u, 30u, 54u, 22u,
-        3u, 35u, 11u, 43u, 1u, 33u, 9u, 41u,
-        51u, 19u, 59u, 27u, 49u, 17u, 57u, 25u,
-        15u, 47u, 7u, 39u, 13u, 45u, 5u, 37u,
-        63u, 31u, 55u, 23u, 61u, 29u, 53u, 21u
-    };
-    uint index = ((pixel.y & 7u) << 3u) | (pixel.x & 7u);
-    return table[index] ^ (frame * 13u);
-}
-
-int2 StableRestirOffset(uint sampleIndex, int radius, uint frame, uint2 pixel)
-{
-    static const int2 offsets[16] =
-    {
-        int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
-        int2(2, 1), int2(-2, 1), int2(2, -1), int2(-2, -1),
-        int2(1, 2), int2(-1, 2), int2(1, -2), int2(-1, -2),
-        int2(3, 0), int2(0, 3), int2(-3, 0), int2(0, -3)
-    };
-    uint rotation = SampleRotation8x8(pixel, frame + sampleIndex);
-    int2 offset = offsets[(sampleIndex + rotation) & 15u];
-    int scale = 1 + (int)((sampleIndex + (rotation >> 2u)) % (uint)max(radius, 1));
-    return clamp(offset * scale, int2(-radius, -radius), int2(radius, radius));
-}
-
-float CurrentRadianceClampLimit(uint2 pixel, float fixedLimit, float multiplier)
-{
-    float currentLum = Luminance(max(g_signalCurrentRadiance[pixel].rgb, 0.0f.xxx));
-    float dynamicLimit = max(currentLum * multiplier + 0.5f, 1.0f);
-    return min(max(fixedLimit, 0.001f), dynamicLimit);
-}
-
-bool ValidateAovPair(float4 currentAov0, float4 currentAov1, float4 currentAov2, float4 candidateAov0, float4 candidateAov1, float4 candidateAov2)
-{
-    if (g_scene.restirStabilityOptions.y < 0.5f)
-    {
-        return true;
+        // Before FinalizeResampling weightSum is the accumulated RIS weight.
+        // Scale it with M so reducing history length does not brighten the
+        // estimator; only the amount of reusable history is shortened.
+        reservoir.weightSum *= maxM / reservoir.M;
+        reservoir.M = maxM;
     }
-    if (currentAov2.w <= 0.5f || candidateAov2.w <= 0.5f || currentAov0.w <= 0.0f || candidateAov0.w <= 0.0f)
+}
+
+float3 CameraRay(uint2 pixel, float2 jitterPixels)
+{
+    uint2 dimensions = RenderDimensions();
+    float2 uv = (float2(pixel) + 0.5f.xx + jitterPixels) / float2(dimensions);
+    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float4 nearPoint = mul(float4(ndc, 0.0f, 1.0f), g_scene.inverseViewProjection);
+    float4 farPoint = mul(float4(ndc, 1.0f, 1.0f), g_scene.inverseViewProjection);
+    nearPoint.xyz /= max(abs(nearPoint.w), 1.0e-8f);
+    farPoint.xyz /= max(abs(farPoint.w), 1.0e-8f);
+    return normalize(farPoint.xyz - nearPoint.xyz);
+}
+
+float3 ReconstructWorldPosition(uint2 pixel, float primaryHitT)
+{
+    float3 rayDirection = CameraRay(pixel, g_scene.jitterOptions.xy);
+    return g_scene.cameraPosition.xyz + rayDirection * primaryHitT;
+}
+
+DiSurface LoadCurrentSurface(uint2 pixel)
+{
+    float4 aov0 = g_denoiseAov0[pixel];
+    float4 aov1 = g_denoiseAov1[pixel];
+    DiSurface surface;
+    surface.viewZ = aov0.w;
+    surface.normal = normalize(aov0.xyz * 2.0f - 1.0f);
+    surface.baseColor = max(aov1.rgb, 0.0f.xxx);
+    surface.roughness = clamp(aov1.w, 0.04f, 1.0f);
+    surface.metallic = saturate(g_signalResidual[pixel].a);
+    surface.identity = g_surfaceIdentity[pixel];
+    float primaryHitT = g_denoiseAov2[pixel].w;
+    surface.valid = primaryHitT > 0.0f && surface.viewZ > 0.0f && surface.identity != 0u;
+    surface.worldPosition = surface.valid ? ReconstructWorldPosition(pixel, primaryHitT) : 0.0f.xxx;
+    surface.rayConeWidth = 0.0f;
+    surface.rayConeSpread = 0.0f;
+    if (surface.valid)
+    {
+        float angularSpread = max(g_scene.performanceOptions.x, 1.0e-6f);
+        surface.rayConeSpread = angularSpread;
+        surface.rayConeWidth = angularSpread * primaryHitT;
+    }
+    return surface;
+}
+
+float3 FresnelSchlick(float cosTheta, float3 f0)
+{
+    return f0 + (1.0f.xxx - saturate(f0)) * pow(1.0f - saturate(cosTheta), 5.0f);
+}
+
+float DistributionGGX(float3 normal, float3 halfVector, float roughness)
+{
+    float alpha = max(roughness * roughness, 0.001f);
+    float alpha2 = alpha * alpha;
+    float nDotH = saturate(dot(normal, halfVector));
+    float denominator = nDotH * nDotH * (alpha2 - 1.0f) + 1.0f;
+    return alpha2 / max(PI * denominator * denominator, 1.0e-8f);
+}
+
+float SmithLambda(float nDotDirection, float roughness)
+{
+    float cosine = max(nDotDirection, 1.0e-6f);
+    float alpha = max(roughness * roughness, 0.001f);
+    float tan2 = max(1.0f - cosine * cosine, 0.0f) / (cosine * cosine);
+    return 0.5f * (sqrt(1.0f + alpha * alpha * tan2) - 1.0f);
+}
+
+float SmithG1(float nDotDirection, float roughness)
+{
+    return nDotDirection > 0.0f ? 1.0f / (1.0f + SmithLambda(nDotDirection, roughness)) : 0.0f;
+}
+
+float MaxComponent(float3 value)
+{
+    return max(value.x, max(value.y, value.z));
+}
+
+float BsdfSpecularProbability(DiSurface surface, float3 viewDirection)
+{
+    float3 f0 = lerp(0.04f.xxx, surface.baseColor, surface.metallic);
+    float fresnelWeight = saturate(MaxComponent(FresnelSchlick(saturate(dot(surface.normal, viewDirection)), f0)));
+    return clamp(0.2f + 0.55f * (1.0f - surface.roughness) + 0.25f * surface.metallic + 0.25f * fresnelWeight, 0.05f, 0.95f);
+}
+
+float EvaluateBsdfPdf(DiSurface surface, float3 viewDirection, float3 lightDirection)
+{
+    float nDotV = saturate(dot(surface.normal, viewDirection));
+    float nDotL = saturate(dot(surface.normal, lightDirection));
+    float diffusePdf = nDotL / PI;
+    float specularPdf = 0.0f;
+    float3 halfSum = viewDirection + lightDirection;
+    if (nDotV > 0.0f && nDotL > 0.0f && dot(halfSum, halfSum) > 1.0e-10f)
+    {
+        float3 halfVector = normalize(halfSum);
+        float vDotH = abs(dot(viewDirection, halfVector));
+        float lDotH = abs(dot(lightDirection, halfVector));
+        float visibleNormalPdf = DistributionGGX(surface.normal, halfVector, surface.roughness)
+            * SmithG1(nDotV, surface.roughness) * vDotH / max(nDotV, 1.0e-7f);
+        specularPdf = visibleNormalPdf / max(4.0f * lDotH, 1.0e-7f);
+    }
+    float specularProbability = BsdfSpecularProbability(surface, viewDirection);
+    return lerp(diffusePdf, specularPdf, specularProbability);
+}
+
+void EvaluateBsdfLobes(
+    DiSurface surface,
+    float3 viewDirection,
+    float3 lightDirection,
+    out float3 diffuse,
+    out float3 specular)
+{
+    diffuse = 0.0f.xxx;
+    specular = 0.0f.xxx;
+    float nDotL = saturate(dot(surface.normal, lightDirection));
+    float nDotV = saturate(dot(surface.normal, viewDirection));
+    float3 halfSum = viewDirection + lightDirection;
+    if (nDotL <= 0.0f || nDotV <= 0.0f || dot(halfSum, halfSum) <= 1.0e-10f)
+    {
+        return;
+    }
+    float3 halfVector = normalize(halfSum);
+    float3 f0 = lerp(0.04f.xxx, surface.baseColor, surface.metallic);
+    float3 fresnel = FresnelSchlick(saturate(dot(halfVector, viewDirection)), f0);
+    float geometry = 1.0f / (1.0f + SmithLambda(nDotV, surface.roughness) + SmithLambda(nDotL, surface.roughness));
+    specular = DistributionGGX(surface.normal, halfVector, surface.roughness) * geometry * fresnel
+        / max(4.0f * nDotV * nDotL, 0.0001f) * nDotL;
+    diffuse = (1.0f.xxx - fresnel) * (1.0f - surface.metallic) * surface.baseColor / PI * nDotL;
+}
+
+uint SelectLightIndex(float sample, uint lightCount)
+{
+    float scaledSample = min(sample, asfloat(0x3f7fffffu)) * (float)lightCount;
+    uint bucket = min((uint)scaledSample, lightCount - 1u);
+    float coin = frac(scaledSample);
+    uint packedAlias = asuint(g_lights[bucket].edge1.w);
+    float acceptProbability = (float)(packedAlias >> 16u) / 65535.0f;
+    uint aliasIndex = min(packedAlias & 0xffffu, lightCount - 1u);
+    return coin < acceptProbability ? bucket : aliasIndex;
+}
+
+float CandidateTriangleUvFootprint(uint3 indices, float coneWidthAtHit, float3 rayDirection);
+float CandidateTextureMipLevel(uint textureIndex, float uvFootprint);
+
+float3 EvaluateMeshEmitterRadiance(
+    RtLight light,
+    float3 barycentrics,
+    float coneWidthAtHit,
+    float3 rayDirection)
+{
+    if (light.meshIdentity.x == 0xffffffffu)
+    {
+        return 0.0f.xxx;
+    }
+
+    RtMaterial material = g_materials[light.meshIdentity.z];
+    if (!HasMaterialFeature(material, MaterialFeatureEmissiveTexture))
+    {
+        return 0.0f.xxx;
+    }
+
+    RtGeometryRecord geometry = g_geometries[light.meshIdentity.x];
+    uint first = geometry.indexOffset + light.meshIdentity.y * 3u;
+    uint3 indices = uint3(g_indices[first], g_indices[first + 1u], g_indices[first + 2u]);
+    float2 texcoord = g_vertices[indices.x].texcoord * barycentrics.x
+        + g_vertices[indices.y].texcoord * barycentrics.y
+        + g_vertices[indices.z].texcoord * barycentrics.z;
+    float uvFootprint = CandidateTriangleUvFootprint(indices, coneWidthAtHit, rayDirection);
+    uint textureIndex = NonUniformResourceIndex(material.textureBaseIndex + TextureSlotEmissive);
+    float mipLevel = CandidateTextureMipLevel(material.textureBaseIndex + TextureSlotEmissive, uvFootprint);
+    float3 emissiveTexture = g_textures[textureIndex].SampleLevel(g_linearSampler, texcoord, mipLevel).rgb;
+    return emissiveTexture * material.emissiveFactor.rgb *
+        material.emissiveFactor.a * g_scene.lightOptions.y;
+}
+
+DiLightEvaluation EvaluateLight(DiSurface surface, uint lightIndex, float2 uv)
+{
+    DiLightEvaluation result = (DiLightEvaluation)0;
+    uint lightCount = (uint)round(g_scene.lightOptions.x);
+    if (!surface.valid || lightIndex >= lightCount)
+    {
+        return result;
+    }
+
+    RtLight light = g_lights[lightIndex];
+    float3 edge0 = light.edge0Type.xyz;
+    float3 edge1 = light.edge1.xyz;
+    float type = light.edge0Type.w;
+    float3 lightPosition;
+    float3 lightBarycentrics = 0.0f.xxx;
+    if (type < 0.5f)
+    {
+        float rootU = sqrt(saturate(uv.x));
+        float edgeWeight0 = rootU * (1.0f - uv.y);
+        float edgeWeight1 = rootU * uv.y;
+        lightBarycentrics = float3(1.0f - rootU, edgeWeight0, edgeWeight1);
+        lightPosition = light.positionArea.xyz + edge0 * edgeWeight0 + edge1 * edgeWeight1;
+    }
+    else
+    {
+        lightPosition = light.positionArea.xyz + edge0 * uv.x + edge1 * uv.y;
+    }
+
+    float3 toLight = lightPosition - surface.worldPosition;
+    float distanceSquared = dot(toLight, toLight);
+    if (distanceSquared <= 1.0e-8f || light.positionArea.w <= 0.0f)
+    {
+        return result;
+    }
+    result.distance = sqrt(distanceSquared);
+    result.direction = toLight / result.distance;
+    float lightCosine = abs(dot(normalize(cross(edge0, edge1)), -result.direction));
+    float selectionPdf = light.radianceCdf.w;
+    if (lightCosine <= 1.0e-5f || selectionPdf <= 0.0f || dot(surface.normal, result.direction) <= 0.0f)
+    {
+        return result;
+    }
+
+    result.sourcePdf = selectionPdf * distanceSquared / max(light.positionArea.w * lightCosine, 1.0e-10f);
+    float3 viewDirection = normalize(g_scene.cameraPosition.xyz - surface.worldPosition);
+    EvaluateBsdfLobes(surface, viewDirection, result.direction, result.diffuse, result.specular);
+    float3 radiance = type < 0.5f
+        ? EvaluateMeshEmitterRadiance(
+            light,
+            lightBarycentrics,
+            surface.rayConeWidth + surface.rayConeSpread * result.distance,
+            result.direction)
+        : light.radianceCdf.rgb * g_scene.lightOptions.z;
+    // Match the path tracer's BSDF-hit technique for emissive triangles.
+    float bsdfPdf = EvaluateBsdfPdf(surface, viewDirection, result.direction);
+    float lightPdf2 = result.sourcePdf * result.sourcePdf;
+    float misWeight = type < 0.5f ? lightPdf2 / max(lightPdf2 + bsdfPdf * bsdfPdf, 1.0e-20f) : 1.0f;
+    result.diffuse *= radiance * misWeight;
+    result.specular *= radiance * misWeight;
+    result.targetPdf = Luminance(max(result.diffuse + result.specular, 0.0f.xxx));
+    result.valid = result.sourcePdf > 0.0f && result.targetPdf > 0.0f &&
+        !isnan(result.targetPdf) && !isinf(result.targetPdf);
+    return result;
+}
+
+float CandidateTriangleUvFootprint(
+    uint3 indices,
+    float coneWidthAtHit,
+    float3 rayDirection)
+{
+    MeshVertex v0 = g_vertices[indices.x];
+    MeshVertex v1 = g_vertices[indices.y];
+    MeshVertex v2 = g_vertices[indices.z];
+    float3 edge0 = v1.position - v0.position;
+    float3 edge1 = v2.position - v0.position;
+    float2 uvEdge0 = v1.texcoord - v0.texcoord;
+    float2 uvEdge1 = v2.texcoord - v0.texcoord;
+    float worldArea2 = length(cross(edge0, edge1));
+    float uvArea2 = abs(uvEdge0.x * uvEdge1.y - uvEdge0.y * uvEdge1.x);
+    if (worldArea2 <= 1.0e-10f || uvArea2 <= 1.0e-12f)
+    {
+        return 0.0f;
+    }
+    float3 geometricNormal = normalize(cross(edge0, edge1));
+    float incidence = max(abs(dot(geometricNormal, normalize(-rayDirection))), 0.15f);
+    return min(max(coneWidthAtHit, 0.0f) * sqrt(uvArea2 / worldArea2) / incidence, 4.0f);
+}
+
+float CandidateTextureMipLevel(uint textureIndex, float uvFootprint)
+{
+    uint resourceIndex = NonUniformResourceIndex(textureIndex);
+    uint width;
+    uint height;
+    uint mipLevels;
+    g_textures[resourceIndex].GetDimensions(0u, width, height, mipLevels);
+    float texelFootprint = max(max(uvFootprint, 0.0f) * (float)max(width, height), 1.0f);
+    return clamp(log2(texelFootprint), 0.0f, (float)max(mipLevels, 1u) - 1.0f);
+}
+
+bool IsAlphaTransparentCandidate(
+    inout RayQuery<RAY_FLAG_NONE> query,
+    DiSurface surface,
+    float3 rayDirection)
+{
+    uint geometryIndex = query.CandidateGeometryIndex();
+    RtGeometryRecord geometry = g_geometries[geometryIndex];
+    RtMaterial material = g_materials[geometry.materialIndex];
+    if (material.alphaMasked == 0u)
     {
         return false;
     }
+    if (!HasMaterialFeature(material, MaterialFeatureBaseColorTexture))
+    {
+        return material.baseColorFactor.a < material.alphaCutoff;
+    }
+    uint first = geometry.indexOffset + query.CandidatePrimitiveIndex() * 3u;
+    uint3 indices = uint3(g_indices[first], g_indices[first + 1u], g_indices[first + 2u]);
+    float2 bary2 = query.CandidateTriangleBarycentrics();
+    float3 bary = float3(1.0f - bary2.x - bary2.y, bary2.x, bary2.y);
+    float2 uv = g_vertices[indices.x].texcoord * bary.x
+        + g_vertices[indices.y].texcoord * bary.y
+        + g_vertices[indices.z].texcoord * bary.z;
+    uint baseColorTexture = material.textureBaseIndex + TextureSlotBaseColor;
+    uint textureIndex = NonUniformResourceIndex(baseColorTexture);
+    float coneWidthAtHit = surface.rayConeWidth + surface.rayConeSpread * query.CandidateTriangleRayT();
+    float uvFootprint = CandidateTriangleUvFootprint(indices, coneWidthAtHit, rayDirection);
+    float mipLevel = CandidateTextureMipLevel(baseColorTexture, uvFootprint);
+    float alpha = material.baseColorFactor.a *
+        g_textures[textureIndex].SampleLevel(g_linearSampler, uv, mipLevel).a;
+    // Alpha-masked base-color textures are imported with coverage-preserving
+    // mips, so the authored material threshold remains invariant with LOD.
+    return alpha < material.alphaCutoff;
+}
 
-    float normalDot = dot(DecodeNormal(currentAov0), DecodeNormal(candidateAov0));
-    float depthDelta = abs(currentAov0.w - candidateAov0.w) / max(currentAov0.w, 1.0f);
-    float albedoDelta = length(currentAov1.rgb - candidateAov1.rgb);
-    float roughnessDelta = abs(currentAov1.w - candidateAov1.w);
+float TraceVisibility(DiSurface surface, DiLightEvaluation light)
+{
+    RayDesc ray;
+    ray.Origin = surface.worldPosition + surface.normal * g_scene.rayOptions.x;
+    ray.Direction = light.direction;
+    ray.TMin = g_scene.rayOptions.x;
+    ray.TMax = max(light.distance - g_scene.rayOptions.x * 2.0f, ray.TMin);
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(g_sceneAs, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xff, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            !IsAlphaTransparentCandidate(query, surface, light.direction))
+        {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return query.CommittedStatus() == COMMITTED_NOTHING ? 1.0f : 0.0f;
+}
+
+bool ValidatePreviousSurface(uint2 currentPixel, uint2 previousPixel, float expectedPreviousDepth)
+{
+    float4 currentAov0 = g_denoiseAov0[currentPixel];
+    float4 currentAov1 = g_denoiseAov1[currentPixel];
+    float4 previousAov0 = g_previousDenoiseAov0[previousPixel];
+    float4 previousAov1 = g_previousDenoiseAov1[previousPixel];
+    float4 previousAov2 = g_previousDenoiseAov2[previousPixel];
+    if (previousAov2.w <= 0.0f ||
+        !ValidatePackedSurfaceIdentity(g_surfaceIdentity[currentPixel], g_previousSurfaceIdentity[previousPixel]))
+    {
+        return false;
+    }
+    float normalDot = dot(normalize(currentAov0.xyz * 2.0f - 1.0f), normalize(previousAov0.xyz * 2.0f - 1.0f));
+    float relativeDepth = abs(previousAov0.w - expectedPreviousDepth) / max(abs(expectedPreviousDepth), 1.0f);
+    float albedoDelta = length(currentAov1.rgb - previousAov1.rgb);
+    float roughnessDelta = abs(currentAov1.w - previousAov1.w);
     return normalDot >= g_scene.validationOptions.x &&
-        depthDelta <= g_scene.validationOptions.y &&
+        relativeDepth <= g_scene.validationOptions.y &&
         albedoDelta <= g_scene.validationOptions.z &&
         roughnessDelta <= g_scene.validationOptions.w;
 }
 
-RestirReservoir EmptyReservoir()
+bool ValidateSpatialSurface(uint2 centerPixel, uint2 neighborPixel)
 {
-    RestirReservoir reservoir;
-    reservoir.radianceWeight = 0.0f.xxxx;
-    reservoir.meta = 0.0f.xxxx;
-    return reservoir;
+    float4 center0 = g_denoiseAov0[centerPixel];
+    float4 center1 = g_denoiseAov1[centerPixel];
+    float4 neighbor0 = g_denoiseAov0[neighborPixel];
+    float4 neighbor1 = g_denoiseAov1[neighborPixel];
+    if (g_denoiseAov2[neighborPixel].w <= 0.0f)
+    {
+        return false;
+    }
+    float normalDot = dot(normalize(center0.xyz * 2.0f - 1.0f), normalize(neighbor0.xyz * 2.0f - 1.0f));
+    float relativeDepth = abs(center0.w - neighbor0.w) / max(abs(center0.w), 1.0f);
+    return normalDot >= g_scene.validationOptions.x &&
+        relativeDepth <= g_scene.validationOptions.y &&
+        length(center1.rgb - neighbor1.rgb) <= max(g_scene.validationOptions.z, 0.1f) &&
+        abs(center1.w - neighbor1.w) <= max(g_scene.validationOptions.w, 0.08f);
 }
 
-void CombineReservoir(inout RestirReservoir reservoir, RestirReservoir candidate, float scale, float temporalFlag, float spatialFlag, float mClamp)
+float3 AcesTonemap(float3 color)
 {
-    if (candidate.meta.w <= 0.5f || candidate.radianceWeight.w <= 0.0f)
-    {
-        return;
-    }
-
-    candidate.radianceWeight.w *= scale;
-    if (candidate.radianceWeight.w <= 0.0f)
-    {
-        return;
-    }
-
-    if (reservoir.meta.w <= 0.5f || reservoir.radianceWeight.w <= 0.0f)
-    {
-        reservoir = candidate;
-        reservoir.meta.y = max(reservoir.meta.y, temporalFlag);
-        reservoir.meta.z = max(reservoir.meta.z, spatialFlag);
-        return;
-    }
-
-    float totalWeight = reservoir.radianceWeight.w + candidate.radianceWeight.w;
-    reservoir.radianceWeight.rgb = (reservoir.radianceWeight.rgb * reservoir.radianceWeight.w + candidate.radianceWeight.rgb * candidate.radianceWeight.w) / max(totalWeight, 0.0001f);
-    reservoir.radianceWeight.w = min(totalWeight, max(mClamp, 0.001f));
-    reservoir.meta.x = min(reservoir.meta.x + candidate.meta.x, max(mClamp, 1.0f));
-    reservoir.meta.y = max(reservoir.meta.y, temporalFlag);
-    reservoir.meta.z += spatialFlag;
-    reservoir.meta.w = 1.0f;
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
-RestirReservoir LoadCurrentReservoir(int2 pixel, uint2 dimensions)
+float3 Tonemap(float3 color)
 {
-    if (pixel.x < 0 || pixel.y < 0 || pixel.x >= (int)dimensions.x || pixel.y >= (int)dimensions.y)
-    {
-        return EmptyReservoir();
-    }
-    return g_restirCurrent[PixelIndex((uint2)pixel, dimensions)];
+    color = max(color * exp2(g_scene.viewOptions.x), 0.0f.xxx);
+    uint toneMapper = (uint)round(g_scene.viewOptions.z);
+    if (toneMapper == 1u) color /= 1.0f.xxx + color;
+    else if (toneMapper == 2u) color = AcesTonemap(color);
+    return pow(saturate(color), 1.0f / max(g_scene.viewOptions.y, 0.01f));
 }
 
-RestirReservoir LoadHistoryReservoir(int2 pixel, uint2 dimensions)
+RTXDI_DIReservoir GenerateLocalCandidates(uint2 pixel, DiSurface surface)
 {
-    if (pixel.x < 0 || pixel.y < 0 || pixel.x >= (int)dimensions.x || pixel.y >= (int)dimensions.y)
+    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
+    uint lightCount = (uint)round(g_scene.lightOptions.x);
+    if (surface.valid && lightCount > 0u)
     {
-        return EmptyReservoir();
-    }
-    return g_restirHistory[PixelIndex((uint2)pixel, dimensions)];
-}
-
-RestirReservoir LoadValidatedHistoryReservoir(uint2 currentPixel, int2 historyPixel, uint2 dimensions)
-{
-    if (!IsInside(historyPixel, dimensions))
-    {
-        return EmptyReservoir();
-    }
-    float4 currentAov0 = g_denoiseAov0[currentPixel];
-    float4 currentAov1 = g_denoiseAov1[currentPixel];
-    float4 currentAov2 = g_denoiseAov2[currentPixel];
-    float4 historyAov0 = g_previousDenoiseAov0[uint2(historyPixel)];
-    float4 historyAov1 = g_previousDenoiseAov1[uint2(historyPixel)];
-    float4 historyAov2 = g_previousDenoiseAov2[uint2(historyPixel)];
-    if (!ValidateAovPair(currentAov0, currentAov1, currentAov2, historyAov0, historyAov1, historyAov2))
-    {
-        return EmptyReservoir();
-    }
-    RestirReservoir reservoir = g_restirHistory[PixelIndex((uint2)historyPixel, dimensions)];
-    float maxAge = max(g_scene.restirStabilityOptions.w, 1.0f);
-    reservoir.radianceWeight.w *= saturate(1.0f - reservoir.meta.x / (maxAge + 1.0f));
-    reservoir.meta.x = min(reservoir.meta.x + 1.0f, maxAge);
-    return reservoir;
-}
-
-RestirReservoir LoadValidatedCurrentReservoir(uint2 currentPixel, int2 candidatePixel, uint2 dimensions)
-{
-    if (!IsInside(candidatePixel, dimensions))
-    {
-        return EmptyReservoir();
-    }
-    if (g_scene.restirStabilityOptions.y > 0.5f &&
-        !ValidateAovPair(g_denoiseAov0[currentPixel], g_denoiseAov1[currentPixel], g_denoiseAov2[currentPixel],
-            g_denoiseAov0[uint2(candidatePixel)], g_denoiseAov1[uint2(candidatePixel)], g_denoiseAov2[uint2(candidatePixel)]))
-    {
-        return EmptyReservoir();
-    }
-    return g_restirCurrent[PixelIndex((uint2)candidatePixel, dimensions)];
-}
-
-RestirReservoir LoadValidatedHistoryReservoirDI(uint2 currentPixel, int2 historyPixel, uint2 dimensions)
-{
-    if (!IsInside(historyPixel, dimensions))
-    {
-        return EmptyReservoir();
-    }
-    float4 currentAov0 = g_denoiseAov0[currentPixel];
-    float4 currentAov1 = g_denoiseAov1[currentPixel];
-    float4 currentAov2 = g_denoiseAov2[currentPixel];
-    float4 historyAov0 = g_previousDenoiseAov0[uint2(historyPixel)];
-    float4 historyAov1 = g_previousDenoiseAov1[uint2(historyPixel)];
-    float4 historyAov2 = g_previousDenoiseAov2[uint2(historyPixel)];
-    if (!ValidateAovPair(currentAov0, currentAov1, currentAov2, historyAov0, historyAov1, historyAov2))
-    {
-        return EmptyReservoir();
-    }
-    RestirReservoir reservoir = g_restirDiHistory[PixelIndex((uint2)historyPixel, dimensions)];
-    float maxAge = max(g_scene.restirStabilityOptions.w, 1.0f);
-    reservoir.radianceWeight.w *= saturate(1.0f - reservoir.meta.x / (maxAge + 1.0f));
-    reservoir.meta.x = min(reservoir.meta.x + 1.0f, maxAge);
-    return reservoir;
-}
-
-RestirReservoir LoadValidatedCurrentReservoirDI(uint2 currentPixel, int2 candidatePixel, uint2 dimensions)
-{
-    if (!IsInside(candidatePixel, dimensions))
-    {
-        return EmptyReservoir();
-    }
-    if (g_scene.restirStabilityOptions.y > 0.5f &&
-        !ValidateAovPair(g_denoiseAov0[currentPixel], g_denoiseAov1[currentPixel], g_denoiseAov2[currentPixel],
-            g_denoiseAov0[uint2(candidatePixel)], g_denoiseAov1[uint2(candidatePixel)], g_denoiseAov2[uint2(candidatePixel)]))
-    {
-        return EmptyReservoir();
-    }
-    return g_restirDiCurrent[PixelIndex((uint2)candidatePixel, dimensions)];
-}
-
-[numthreads(8, 8, 1)]
-void RestirTemporalSpatialCS(uint3 dispatchThreadId : SV_DispatchThreadID)
-{
-    uint2 dimensions = (uint2)round(g_scene.rayOptions.zw);
-    uint2 pixel = dispatchThreadId.xy;
-    if (pixel.x >= dimensions.x || pixel.y >= dimensions.y)
-    {
-        return;
-    }
-
-    uint pixelIndex = PixelIndex(pixel, dimensions);
-    uint accumulatedFrames = (uint)round(g_scene.frameOptions.x);
-    uint spatialPasses = min((uint)round(g_scene.restirOptions.y), 4u);
-    RestirReservoir reservoir = g_restirCurrent[pixelIndex];
-
-    if (accumulatedFrames > 0u && g_scene.restirOptions.x > 0.5f)
-    {
-        int2 historyPixel = int2(pixel);
-        if (g_scene.restirStabilityOptions.x > 0.5f)
+        uint candidateCount = clamp((uint)round(g_scene.restirDiOptions.z), 1u, 4u);
+        uint sampleIndex = g_scene.frameOptions.w;
+        [loop]
+        for (uint candidate = 0u; candidate < candidateCount; ++candidate)
         {
-            float2 motion = g_denoiseAov2[pixel].xy;
-            historyPixel = int2(round(float2(pixel) - motion * float2(dimensions)));
-        }
-        CombineReservoir(reservoir, LoadValidatedHistoryReservoir(pixel, historyPixel, dimensions), 0.75f, 1.0f, 0.0f, g_scene.restirOptions.w);
-    }
-
-    if (accumulatedFrames > 0u && spatialPasses > 0u)
-    {
-        int radius = max((int)round(g_scene.restirOptions.z), 1);
-        uint sampleCount = min(spatialPasses * 4u, 16u);
-        uint frameCounter = (uint)round(g_scene.frameOptions.w);
-
-        for (uint i = 0u; i < 16u; ++i)
-        {
-            if (i >= sampleCount)
+            uint dimensionBase = RtxdiDimensionCandidateBase + candidate * 4u;
+            uint lightIndex = SelectLightIndex(
+                OwenScrambledSobol1D(pixel, sampleIndex, dimensionBase),
+                lightCount);
+            float2 uv = OwenScrambledSobol2D(pixel, sampleIndex, dimensionBase + 1u);
+            DiLightEvaluation evaluation = EvaluateLight(surface, lightIndex, uv);
+            if (evaluation.valid)
             {
-                break;
+                RTXDI_StreamSample(
+                    reservoir,
+                    lightIndex,
+                    uv,
+                    OwenScrambledSobol1D(pixel, sampleIndex, dimensionBase + 3u),
+                    evaluation.targetPdf,
+                    rcp(evaluation.sourcePdf));
             }
-
-            int2 offset = StableRestirOffset(i, radius, frameCounter, pixel);
-            RestirReservoir currentNeighbor = LoadValidatedCurrentReservoir(pixel, int2(pixel) + offset, dimensions);
-            CombineReservoir(reservoir, currentNeighbor, 0.5f, 0.0f, 1.0f, g_scene.restirOptions.w);
-
-            RestirReservoir historyNeighbor = LoadValidatedHistoryReservoir(pixel, int2(pixel) + offset, dimensions);
-            CombineReservoir(reservoir, historyNeighbor, 0.35f, 1.0f, 1.0f, g_scene.restirOptions.w);
-        }
-    }
-
-    if (reservoir.meta.w > 0.5f)
-    {
-        float limit = CurrentRadianceClampLimit(pixel, g_scene.restirOptions.w, 4.0f);
-        float lum = Luminance(max(reservoir.radianceWeight.rgb, 0.0f.xxx));
-        if (lum > limit)
-        {
-            reservoir.radianceWeight.rgb *= limit / max(lum, 0.0001f);
-        }
-    }
-
-    g_restirSpatial[pixelIndex] = reservoir;
-}
-
-[numthreads(8, 8, 1)]
-void RestirTemporalSpatialDICS(uint3 dispatchThreadId : SV_DispatchThreadID)
-{
-    uint2 dimensions = (uint2)round(g_scene.rayOptions.zw);
-    uint2 pixel = dispatchThreadId.xy;
-    if (pixel.x >= dimensions.x || pixel.y >= dimensions.y)
-    {
-        return;
-    }
-
-    uint pixelIndex = PixelIndex(pixel, dimensions);
-    uint accumulatedFrames = (uint)round(g_scene.frameOptions.x);
-    uint spatialPasses = min((uint)round(g_scene.restirDiOptions.y), 4u);
-    float mClamp = max(g_scene.restirDiOptions.w, 0.001f);
-    RestirReservoir reservoir = g_restirDiCurrent[pixelIndex];
-
-    if (accumulatedFrames > 0u && g_scene.restirDiOptions.x > 0.5f)
-    {
-        int2 historyPixel = int2(pixel);
-        if (g_scene.restirStabilityOptions.x > 0.5f)
-        {
-            float2 motion = g_denoiseAov2[pixel].xy;
-            historyPixel = int2(round(float2(pixel) - motion * float2(dimensions)));
-        }
-        CombineReservoir(reservoir, LoadValidatedHistoryReservoirDI(pixel, historyPixel, dimensions), 0.75f, 1.0f, 0.0f, mClamp);
-    }
-
-    if (accumulatedFrames > 0u && spatialPasses > 0u)
-    {
-        int radius = max((int)round(g_scene.restirOptions.z), 1);
-        uint sampleCount = min(spatialPasses * 4u, 16u);
-        uint frameCounter = (uint)round(g_scene.frameOptions.w) ^ 37u;
-
-        for (uint i = 0u; i < 16u; ++i)
-        {
-            if (i >= sampleCount)
+            else
             {
-                break;
+                reservoir.M += 1.0f;
             }
-
-            int2 offset = StableRestirOffset(i, radius, frameCounter, pixel);
-            RestirReservoir currentNeighbor = LoadValidatedCurrentReservoirDI(pixel, int2(pixel) + offset, dimensions);
-            CombineReservoir(reservoir, currentNeighbor, 0.5f, 0.0f, 1.0f, mClamp);
-
-            RestirReservoir historyNeighbor = LoadValidatedHistoryReservoirDI(pixel, int2(pixel) + offset, dimensions);
-            CombineReservoir(reservoir, historyNeighbor, 0.35f, 1.0f, 1.0f, mClamp);
         }
+        RTXDI_FinalizeResampling(reservoir, 1.0f, max(reservoir.M, 1.0f));
     }
-
-    if (reservoir.meta.w > 0.5f)
-    {
-        float limit = CurrentRadianceClampLimit(pixel, mClamp, 5.0f);
-        float lum = Luminance(max(reservoir.radianceWeight.rgb, 0.0f.xxx));
-        if (lum > limit)
-        {
-            reservoir.radianceWeight.rgb *= limit / max(lum, 0.0001f);
-        }
-    }
-
-    g_restirDiSpatial[pixelIndex] = reservoir;
+    return reservoir;
 }
+
+RTXDI_DIReservoir ApplyTemporalReuse(
+    uint2 pixel,
+    DiSurface surface,
+    RTXDI_DIReservoir current)
+{
+    uint2 dimensions = RenderDimensions();
+    RTXDI_DIReservoir result = RTXDI_EmptyDIReservoir();
+    RTXDI_CombineDIReservoirs(result, current, 0.5f, current.targetPdf);
+    bool acceptedHistory = false;
+    uint acceptedHistoryAge = 0u;
+
+    uint historyDomains = (uint)round(g_scene.environmentOptions.w);
+    bool useHistory = surface.valid && g_scene.restirDiOptions.x > 0.5f &&
+        g_scene.restirStabilityOptions.x > 0.5f &&
+        (historyDomains & (HISTORY_DOMAIN_SURFACE | HISTORY_DOMAIN_LIGHTING)) ==
+            (HISTORY_DOMAIN_SURFACE | HISTORY_DOMAIN_LIGHTING);
+    if (useHistory)
+    {
+        float4 motion = g_denoiseAov2[pixel];
+        float2 jitterDelta = g_scene.jitterOptions.xy - g_scene.jitterOptions.zw;
+        float2 historyPosition = float2(pixel) + motion.xy * float2(dimensions) + jitterDelta;
+        int2 basePixel = int2(floor(historyPosition));
+        float2 fraction = frac(historyPosition);
+        float bestWeight = -1.0f;
+        uint2 bestPixel = 0u.xx;
+        bool found = false;
+        [unroll]
+        for (int y = 0; y < 2; ++y)
+        {
+            [unroll]
+            for (int x = 0; x < 2; ++x)
+            {
+                int2 candidate = basePixel + int2(x, y);
+                if (any(candidate < 0) || any(candidate >= int2(dimensions))) continue;
+                uint2 candidatePixel = uint2(candidate);
+                float weight = (x == 0 ? 1.0f - fraction.x : fraction.x)
+                    * (y == 0 ? 1.0f - fraction.y : fraction.y);
+                if (weight > bestWeight && ValidatePreviousSurface(pixel, candidatePixel, surface.viewZ + motion.z))
+                {
+                    bestWeight = weight;
+                    bestPixel = candidatePixel;
+                    found = true;
+                }
+            }
+        }
+
+        // Reservoirs carry a discrete light identity, so the valid bilinear
+        // taps cannot be blended. If all four taps are rejected, perform the
+        // same depth-aware one-pixel dilation used by the surface-history
+        // contract and select the closest valid depth instead.
+        if (!found)
+        {
+            int2 dilationCenter = int2(round(historyPosition));
+            float bestDepthError = 1.0e30f;
+            [unroll]
+            for (int y = -1; y <= 1; ++y)
+            {
+                [unroll]
+                for (int x = -1; x <= 1; ++x)
+                {
+                    int2 candidate = dilationCenter + int2(x, y);
+                    if (any(candidate < 0) || any(candidate >= int2(dimensions))) continue;
+                    uint2 candidatePixel = uint2(candidate);
+                    if (!ValidatePreviousSurface(pixel, candidatePixel, surface.viewZ + motion.z)) continue;
+                    float depthError = abs(g_previousDenoiseAov0[candidatePixel].w - (surface.viewZ + motion.z));
+                    if (depthError < bestDepthError)
+                    {
+                        bestDepthError = depthError;
+                        bestPixel = candidatePixel;
+                        found = true;
+                    }
+                }
+            }
+        }
+
+        if (found)
+        {
+            RTXDI_DIReservoir previous = LoadHistoryReservoir(bestPixel);
+            previous.M = min(previous.M, max(g_scene.restirDiOptions.w, 1.0f));
+            previous.age = min(previous.age + 1u, 255u);
+            if (previous.age > (uint)max(round(g_scene.restirStabilityOptions.w), 1.0f))
+            {
+                previous = RTXDI_EmptyDIReservoir();
+            }
+            if (RTXDI_IsValidDIReservoir(previous))
+            {
+                uint lightIndex = RTXDI_GetDIReservoirLightIndex(previous);
+                DiLightEvaluation evaluation = EvaluateLight(surface, lightIndex, RTXDI_GetDIReservoirSampleUV(previous));
+                float targetAtCurrent = evaluation.valid ? evaluation.targetPdf : 0.0f;
+                float selectionCoin = OwenScrambledSobol1D(
+                    pixel,
+                    g_scene.frameOptions.w,
+                    RtxdiDimensionTemporalCoin);
+                RTXDI_CombineDIReservoirs(result, previous, selectionCoin, targetAtCurrent);
+                acceptedHistory = targetAtCurrent > 0.0f;
+                acceptedHistoryAge = previous.age;
+            }
+        }
+    }
+    // RTXDI's age field normally describes cached visibility. This renderer
+    // always traces final visibility, so use it as the surface-reservoir
+    // history length instead. Pass B uses it to spend eight neighbors only on
+    // disocclusions and young history, and four on stable surfaces.
+    result.age = acceptedHistory ? acceptedHistoryAge : 0u;
+    ClampReservoirM(result, g_scene.restirDiOptions.w);
+    RTXDI_FinalizeResampling(result, 1.0f, max(result.M, 1.0f));
+    return result;
+}
+
+// Pass A: candidate generation and temporal resampling are register-local.
+// The previous-frame reservoir (g_restirHistory) remains immutable for the
+// complete dispatch; only the A/B scratch reservoir is written.
+[numthreads(8, 8, 1)]
+void RtxdiDiCandidateCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 pixel = dispatchThreadId.xy;
+    uint2 dimensions = RenderDimensions();
+    if (any(pixel >= dimensions)) return;
+
+    DiSurface surface = LoadCurrentSurface(pixel);
+    RTXDI_DIReservoir local = GenerateLocalCandidates(pixel, surface);
+    StoreSpatialReservoir(pixel, ApplyTemporalReuse(pixel, surface, local));
+}
+
+// Kept as a shader-build compatibility entry point. Runtime dispatch uses the
+// fused candidate/temporal pass above.
+[numthreads(8, 8, 1)]
+void RtxdiDiTemporalCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+}
+
+static const int2 SpatialOffsets[16] =
+{
+    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1),
+    int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+    int2(-2, -1), int2(2, 1), int2(-1, 2), int2(1, -2)
+};
+
+void ShadeAndPublishReservoir(
+    uint2 pixel,
+    uint2 dimensions,
+    DiSurface surface,
+    inout RTXDI_DIReservoir reservoir)
+{
+    float3 diffuse = 0.0f.xxx;
+    float3 specular = 0.0f.xxx;
+    float inputContributionEnergy = 0.0f;
+    float outputContributionEnergy = 0.0f;
+    if (surface.valid && RTXDI_IsValidDIReservoir(reservoir))
+    {
+        DiLightEvaluation evaluation = EvaluateLight(
+            surface,
+            RTXDI_GetDIReservoirLightIndex(reservoir),
+            RTXDI_GetDIReservoirSampleUV(reservoir));
+        // Re-evaluate target/PDF and final visibility at the current surface.
+        // Invalid/stale samples are removed before direct history publication.
+        if (evaluation.valid)
+        {
+            reservoir.targetPdf = evaluation.targetPdf;
+            float visibility = TraceVisibility(surface, evaluation);
+            uint reservoirHistoryAge = reservoir.age;
+            RTXDI_StoreVisibilityInDIReservoir(reservoir, visibility.xxx, visibility <= 0.0f);
+            // Preserve the temporal surface-history length. Visibility is not
+            // reused by this path; it is re-evaluated exactly every frame.
+            reservoir.age = reservoirHistoryAge;
+            float invPdf = RTXDI_GetDIReservoirInvPdf(reservoir);
+            diffuse = evaluation.diffuse * invPdf * visibility;
+            specular = evaluation.specular * invPdf * visibility;
+            float contributionLimit = max(g_scene.giOptions.y, 0.0f);
+            float luminance = Luminance(diffuse + specular);
+            inputContributionEnergy = luminance;
+            if (contributionLimit > 0.0f && luminance > contributionLimit)
+            {
+                float compression = contributionLimit / max(luminance, 1.0e-6f);
+                diffuse *= compression;
+                specular *= compression;
+            }
+            outputContributionEnergy = Luminance(diffuse + specular);
+        }
+        else
+        {
+            reservoir = RTXDI_EmptyDIReservoir();
+        }
+    }
+    StoreCurrentReservoir(pixel, reservoir);
+
+    float4 diffuseSignal = g_signalDiffuse[pixel];
+    float4 specularSignal = g_signalSpecular[pixel];
+    diffuseSignal.rgb += diffuse;
+    specularSignal.rgb += specular;
+    g_signalDiffuse[pixel] = diffuseSignal;
+    g_signalSpecular[pixel] = specularSignal;
+
+    if (QualityContributionEnabled(dimensions))
+    {
+        float2 pathEnergy = UnpackQualityContributionEnergy(g_qualityContribution[pixel]);
+        g_qualityContribution[pixel] = PackQualityContributionEnergy(
+            pathEnergy.x + inputContributionEnergy,
+            pathEnergy.y + outputContributionEnergy);
+    }
+
+    // A denoiser/composite graph reconstructs beauty directly from the split
+    // signals below. Avoid writing and tonemapping three full-resolution
+    // intermediates that the graph immediately overwrites.
+    if ((uint)round(g_scene.debugOptions.x) == 0u && g_scene.performanceOptions.w < 0.5f)
+    {
+        float3 hdr = max(g_postDenoiseHdr[pixel].rgb + diffuse + specular, 0.0f.xxx);
+        g_postDenoiseHdr[pixel] = float4(hdr, 1.0f);
+        g_accumulation[pixel] = float4(hdr, 1.0f);
+        g_output[pixel] = float4(Tonemap(hdr), 1.0f);
+    }
+}
+
+// Pass B: spatial reuse reads only immutable Pass-A scratch. It then performs
+// exact target/PDF/visibility evaluation, shades, and publishes the next-frame
+// history directly into the other physical reservoir.
+[numthreads(8, 8, 1)]
+void RtxdiDiSpatialCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 pixel = dispatchThreadId.xy;
+    uint2 dimensions = RenderDimensions();
+    if (any(pixel >= dimensions)) return;
+
+    DiSurface surface = LoadCurrentSurface(pixel);
+    RTXDI_DIReservoir center = LoadSpatialReservoir(pixel);
+    RTXDI_DIReservoir result = RTXDI_EmptyDIReservoir();
+    RTXDI_CombineDIReservoirs(result, center, 0.5f, center.targetPdf);
+    uint spatialPasses = clamp((uint)round(g_scene.restirDiOptions.y), 0u, 4u);
+    if (surface.valid && spatialPasses > 0u)
+    {
+        // The default two-pass setting maps to four samples on stable history
+        // and eight for disocclusion/young history. Higher legacy settings do
+        // not silently inflate this optimized interactive kernel to 16 taps.
+        uint configuredSamples = min(spatialPasses * 4u, 8u);
+        uint sampleCount = min(center.age <= 1u ? 8u : 4u, configuredSamples);
+        float radiusScale = max(g_scene.restirOptions.z / 16.0f, 0.25f);
+        uint sampleIndex = g_scene.frameOptions.w;
+        uint offsetRotation = uint(OwenScrambledSobol1D(
+            pixel,
+            sampleIndex,
+            RtxdiDimensionSpatialRotation) * 16.0f) & 15u;
+        [loop]
+        for (uint i = 0u; i < sampleCount; ++i)
+        {
+            int2 offset = int2(round(float2(SpatialOffsets[(i + offsetRotation) & 15u]) * radiusScale));
+            if (all(offset == 0)) offset.x = 1;
+            int2 neighbor = int2(pixel) + offset;
+            if (any(neighbor < 0) || any(neighbor >= int2(dimensions))) continue;
+            uint2 neighborPixel = uint2(neighbor);
+            if (!ValidateSpatialSurface(pixel, neighborPixel)) continue;
+
+            RTXDI_DIReservoir candidate = LoadSpatialReservoir(neighborPixel);
+            candidate.M = min(candidate.M, max(g_scene.restirDiOptions.w, 1.0f));
+            candidate.spatialDistance += offset;
+            if (!RTXDI_IsValidDIReservoir(candidate)) continue;
+            DiLightEvaluation evaluation = EvaluateLight(
+                surface,
+                RTXDI_GetDIReservoirLightIndex(candidate),
+                RTXDI_GetDIReservoirSampleUV(candidate));
+            float selectionCoin = OwenScrambledSobol1D(
+                pixel,
+                sampleIndex,
+                RtxdiDimensionSpatialCoinBase + i);
+            RTXDI_CombineDIReservoirs(result, candidate, selectionCoin, evaluation.valid ? evaluation.targetPdf : 0.0f);
+        }
+    }
+    ClampReservoirM(result, g_scene.restirDiOptions.w);
+    RTXDI_FinalizeResampling(result, 1.0f, max(result.M, 1.0f));
+    ShadeAndPublishReservoir(pixel, dimensions, surface, result);
+}
+
+// Kept as a shader-build compatibility entry point. Runtime dispatch uses the
+// fused spatial/visibility/shade pass above.
+[numthreads(8, 8, 1)]
+void RtxdiDiShadeCS(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+}
+
+#else
+
+// Keep every build configuration shader-complete. These entry points are not
+// dispatched when RTXDI is disabled or unavailable.
+[numthreads(8, 8, 1)] void RtxdiDiCandidateCS(uint3 dispatchThreadId : SV_DispatchThreadID) { }
+[numthreads(8, 8, 1)] void RtxdiDiTemporalCS(uint3 dispatchThreadId : SV_DispatchThreadID) { }
+[numthreads(8, 8, 1)] void RtxdiDiSpatialCS(uint3 dispatchThreadId : SV_DispatchThreadID) { }
+[numthreads(8, 8, 1)] void RtxdiDiShadeCS(uint3 dispatchThreadId : SV_DispatchThreadID) { }
+
+#endif

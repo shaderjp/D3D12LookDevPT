@@ -60,9 +60,36 @@
     <EnableDLSS Condition="'$(EnableDLSS)'==''">true</EnableDLSS>
     <D3D12LookDevPtWithDlss Condition="'$(EnableDLSS)'=='true' Or '$(EnableDLSS)'=='True' Or '$(EnableDLSS)'=='1'">1</D3D12LookDevPtWithDlss>
     <D3D12LookDevPtWithDlss Condition="'$(D3D12LookDevPtWithDlss)'==''">0</D3D12LookDevPtWithDlss>
+    <EnableNRD Condition="'$(EnableNRD)'==''">true</EnableNRD>
+    <D3D12LookDevPtWithNrd Condition="'$(EnableNRD)'=='true' Or '$(EnableNRD)'=='True' Or '$(EnableNRD)'=='1'">1</D3D12LookDevPtWithNrd>
+    <D3D12LookDevPtWithNrd Condition="'$(D3D12LookDevPtWithNrd)'==''">0</D3D12LookDevPtWithNrd>
     <StreamlineRoot>$(ProjectDir)ThirdParty\Streamline</StreamlineRoot>
     <DlssRoot>$(ProjectDir)ThirdParty\DLSS</DlssRoot>
     <DlssIncludeDirs Condition="'$(D3D12LookDevPtWithDlss)'=='1'">$(StreamlineRoot)\include;$(DlssRoot)\include;</DlssIncludeDirs>
+    <NrdRoot>$(ProjectDir)ThirdParty\NRD</NrdRoot>
+    <NrdBuildRoot>$(NrdRoot)\Build\$(LookDevPtPlatformToolset)\$(Platform)\$(Configuration)</NrdBuildRoot>
+    <NrdLibDir>$(NrdBuildRoot)\Lib</NrdLibDir>
+    <NrdLibName>NRD.lib</NrdLibName>
+    <NrdShaderMakeBlobLibName>ShaderMakeBlob.lib</NrdShaderMakeBlobLibName>
+    <NrdIncludeDirs Condition="'$(D3D12LookDevPtWithNrd)'=='1'">$(NrdRoot)\Include;</NrdIncludeDirs>
+    <NrdAdditionalDependencies Condition="'$(D3D12LookDevPtWithNrd)'=='1'">$(NrdLibName);$(NrdShaderMakeBlobLibName);</NrdAdditionalDependencies>
+    <NrdAdditionalLibraryDirs Condition="'$(D3D12LookDevPtWithNrd)'=='1'">$(NrdLibDir);</NrdAdditionalLibraryDirs>
+    <EnableRTXDI Condition="'$(EnableRTXDI)'==''">false</EnableRTXDI>
+    <D3D12LookDevPtRtxdiRequested Condition="'$(EnableRTXDI)'=='true' Or '$(EnableRTXDI)'=='True' Or '$(EnableRTXDI)'=='1'">1</D3D12LookDevPtRtxdiRequested>
+    <D3D12LookDevPtRtxdiRequested Condition="'$(D3D12LookDevPtRtxdiRequested)'==''">0</D3D12LookDevPtRtxdiRequested>
+    <RtxdiRoot Condition="'$(RtxdiRoot)'==''">$(ProjectDir)ThirdParty\RTXDI</RtxdiRoot>
+    <RtxdiRuntimeRoot>$(RtxdiRoot)\Libraries\Rtxdi</RtxdiRuntimeRoot>
+    <RtxdiSdkAvailable>false</RtxdiSdkAvailable>
+    <RtxdiSdkAvailable Condition="Exists('$(RtxdiRuntimeRoot)\Include\Rtxdi\RtxdiParameters.h') And Exists('$(RtxdiRuntimeRoot)\Source\ReSTIRDI.cpp') And Exists('$(RtxdiRuntimeRoot)\CMakeLists.txt')">true</RtxdiSdkAvailable>
+    <D3D12LookDevPtWithRtxdi Condition="'$(D3D12LookDevPtRtxdiRequested)'=='1' And '$(RtxdiSdkAvailable)'=='true'">1</D3D12LookDevPtWithRtxdi>
+    <D3D12LookDevPtWithRtxdi Condition="'$(D3D12LookDevPtWithRtxdi)'==''">0</D3D12LookDevPtWithRtxdi>
+    <RtxdiBuildRoot>$(RtxdiRoot)\Build\$(LookDevPtPlatformToolset)\$(Platform)\$(Configuration)</RtxdiBuildRoot>
+    <RtxdiLibDir>$(RtxdiBuildRoot)\Lib</RtxdiLibDir>
+    <RtxdiLibName>Rtxdi.lib</RtxdiLibName>
+    <RtxdiIncludeDirs Condition="'$(D3D12LookDevPtWithRtxdi)'=='1'">$(RtxdiRuntimeRoot)\Include;</RtxdiIncludeDirs>
+    <RtxdiAdditionalDependencies Condition="'$(D3D12LookDevPtWithRtxdi)'=='1'">$(RtxdiLibName);</RtxdiAdditionalDependencies>
+    <RtxdiAdditionalLibraryDirs Condition="'$(D3D12LookDevPtWithRtxdi)'=='1'">$(RtxdiLibDir);</RtxdiAdditionalLibraryDirs>
+    <RtxdiDxcInclude Condition="'$(D3D12LookDevPtWithRtxdi)'=='1'">-I &quot;$(RtxdiRuntimeRoot)\Include&quot;</RtxdiDxcInclude>
     <NuGetPackageRoot Condition="'$(NuGetPackageRoot)'==''">$(UserProfile)\.nuget\packages\</NuGetPackageRoot>
     <AgilitySdkBinDir>$(NuGetPackageRoot)microsoft.direct3d.d3d12\1.619.3\build\native\bin\x64\</AgilitySdkBinDir>
     <DxcExe>$(NuGetPackageRoot)microsoft.direct3d.dxc\1.9.2602.17\build\native\bin\x64\dxc.exe</DxcExe>
@@ -72,8 +99,8 @@
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;UNICODE;_UNICODE;NOMINMAX;D3D12LOOKDEVPT_WITH_DLSS=$(D3D12LookDevPtWithDlss);%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Source;$(ProjectDir)Shaders;$(ProjectDir)ThirdParty\imgui;$(ProjectDir)ThirdParty\imgui\backends;$(ProjectDir)ThirdParty\DirectXTex\DirectXTex;$(ProjectDir)ThirdParty\DirectXTex\Common;$(ProjectDir)ThirdParty\assimp\include;$(AssimpBuildRoot)\include;$(DlssIncludeDirs)%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;UNICODE;_UNICODE;NOMINMAX;D3D12LOOKDEVPT_WITH_DLSS=$(D3D12LookDevPtWithDlss);D3D12LOOKDEVPT_WITH_NRD=$(D3D12LookDevPtWithNrd);D3D12LOOKDEVPT_RTXDI_REQUESTED=$(D3D12LookDevPtRtxdiRequested);D3D12LOOKDEVPT_RTXDI_SDK_AVAILABLE=$(RtxdiSdkAvailable);D3D12LOOKDEVPT_WITH_RTXDI=$(D3D12LookDevPtWithRtxdi);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)Source;$(ProjectDir)Shaders;$(ProjectDir)ThirdParty\imgui;$(ProjectDir)ThirdParty\imgui\backends;$(ProjectDir)ThirdParty\DirectXTex\DirectXTex;$(ProjectDir)ThirdParty\DirectXTex\Common;$(ProjectDir)ThirdParty\assimp\include;$(AssimpBuildRoot)\include;$(DlssIncludeDirs)$(NrdIncludeDirs)$(RtxdiIncludeDirs)%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
@@ -82,8 +109,8 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(AssimpLibName);$(AssimpZlibName);DirectXTex.lib;d3d12.lib;dxgi.lib;dxguid.lib;d3dcompiler.lib;comdlg32.lib;windowscodecs.lib;ole32.lib;shell32.lib;advapi32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(AssimpLibDir);$(AssimpZlibDir);$(DirectXTexLibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>$(AssimpLibName);$(AssimpZlibName);$(NrdAdditionalDependencies)$(RtxdiAdditionalDependencies)DirectXTex.lib;d3d12.lib;dxgi.lib;dxguid.lib;d3dcompiler.lib;comdlg32.lib;windowscodecs.lib;ole32.lib;shell32.lib;advapi32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(AssimpLibDir);$(AssimpZlibDir);$(DirectXTexLibDir);$(NrdAdditionalLibraryDirs)$(RtxdiAdditionalLibraryDirs)%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <DelayLoadDLLs>d3d12.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -93,8 +120,8 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;UNICODE;_UNICODE;NOMINMAX;D3D12LOOKDEVPT_WITH_DLSS=$(D3D12LookDevPtWithDlss);%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Source;$(ProjectDir)Shaders;$(ProjectDir)ThirdParty\imgui;$(ProjectDir)ThirdParty\imgui\backends;$(ProjectDir)ThirdParty\DirectXTex\DirectXTex;$(ProjectDir)ThirdParty\DirectXTex\Common;$(ProjectDir)ThirdParty\assimp\include;$(AssimpBuildRoot)\include;$(DlssIncludeDirs)%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;UNICODE;_UNICODE;NOMINMAX;D3D12LOOKDEVPT_WITH_DLSS=$(D3D12LookDevPtWithDlss);D3D12LOOKDEVPT_WITH_NRD=$(D3D12LookDevPtWithNrd);D3D12LOOKDEVPT_RTXDI_REQUESTED=$(D3D12LookDevPtRtxdiRequested);D3D12LOOKDEVPT_RTXDI_SDK_AVAILABLE=$(RtxdiSdkAvailable);D3D12LOOKDEVPT_WITH_RTXDI=$(D3D12LookDevPtWithRtxdi);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)Source;$(ProjectDir)Shaders;$(ProjectDir)ThirdParty\imgui;$(ProjectDir)ThirdParty\imgui\backends;$(ProjectDir)ThirdParty\DirectXTex\DirectXTex;$(ProjectDir)ThirdParty\DirectXTex\Common;$(ProjectDir)ThirdParty\assimp\include;$(AssimpBuildRoot)\include;$(DlssIncludeDirs)$(NrdIncludeDirs)$(RtxdiIncludeDirs)%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
@@ -105,12 +132,13 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>$(AssimpLibName);$(AssimpZlibName);DirectXTex.lib;d3d12.lib;dxgi.lib;dxguid.lib;d3dcompiler.lib;comdlg32.lib;windowscodecs.lib;ole32.lib;shell32.lib;advapi32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(AssimpLibDir);$(AssimpZlibDir);$(DirectXTexLibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>$(AssimpLibName);$(AssimpZlibName);$(NrdAdditionalDependencies)$(RtxdiAdditionalDependencies)DirectXTex.lib;d3d12.lib;dxgi.lib;dxguid.lib;d3dcompiler.lib;comdlg32.lib;windowscodecs.lib;ole32.lib;shell32.lib;advapi32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(AssimpLibDir);$(AssimpZlibDir);$(DirectXTexLibDir);$(NrdAdditionalLibraryDirs)$(RtxdiAdditionalLibraryDirs)%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <DelayLoadDLLs>d3d12.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Source\BenchmarkHarness.cpp" />
     <ClCompile Include="Source\D3D12PathTracingBackend.cpp" />
     <ClCompile Include="Source\DlssBackend.cpp" />
     <ClCompile Include="Source\DXSample.cpp" />
@@ -118,7 +146,10 @@
     <ClCompile Include="Source\Main.cpp" />
     <ClCompile Include="Source\McpDispatcher.cpp" />
     <ClCompile Include="Source\McpServer.cpp" />
+    <ClCompile Include="Source\NrdBackend.cpp" />
     <ClCompile Include="Source\PathTracingScene.cpp" />
+    <ClCompile Include="Source\QualitySettingsJson.cpp" />
+    <ClCompile Include="Source\RtxdiBackend.cpp" />
     <ClCompile Include="Source\SceneImporter.cpp" />
     <ClCompile Include="Source\SimpleJson.cpp" />
     <ClCompile Include="Source\stdafx.cpp" />
@@ -134,15 +165,23 @@
     <ClCompile Include="ThirdParty\imgui\backends\imgui_impl_win32.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Source\BenchmarkHarness.h" />
     <ClInclude Include="Source\D3D12PathTracingBackend.h" />
     <ClInclude Include="Source\DlssBackend.h" />
+    <ClInclude Include="Source\DenoiseSettingsJson.h" />
     <ClInclude Include="Source\DXSample.h" />
     <ClInclude Include="Source\DXSampleHelper.h" />
     <ClInclude Include="Source\EditorTypes.h" />
     <ClInclude Include="Source\FpsCamera.h" />
     <ClInclude Include="Source\McpDispatcher.h" />
     <ClInclude Include="Source\McpServer.h" />
+    <ClInclude Include="Source\NrdBackend.h" />
     <ClInclude Include="Source\PathTracingScene.h" />
+    <ClInclude Include="Source\ProjectPath.h" />
+    <ClInclude Include="Source\QualitySettings.h" />
+    <ClInclude Include="Source\QualitySettingsJson.h" />
+    <ClInclude Include="Source\RenderStabilityTypes.h" />
+    <ClInclude Include="Source\RtxdiBackend.h" />
     <ClInclude Include="Source\SceneImporter.h" />
     <ClInclude Include="Source\SceneTypes.h" />
     <ClInclude Include="Source\SimpleJson.h" />
@@ -156,12 +195,18 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
     <None Include="Shaders\PathTracingABI.hlsli" />
+    <None Include="Shaders\PathTracingSampling.hlsli" />
+    <None Include="Shaders\PathTracingSceneConstants.hlsli" />
     <None Include="Shaders\PathTracing.hlsl" />
     <None Include="Shaders\PathTracingReSTIR.hlsl" />
     <None Include="Shaders\PathTracingReSTIRDI.hlsl" />
     <None Include="Shaders\PathTracingReSTIRCombined.hlsl" />
     <None Include="Shaders\ReSTIRResolve.hlsl" />
     <None Include="Shaders\PathTracingDenoise.hlsl" />
+    <None Include="Shaders\PathTracingNrd.hlsl" />
+    <None Include="Shaders\PathTracingQualityCounters.hlsli" />
+    <None Include="Shaders\PathTracingQualityCounters.hlsl" />
+    <None Include="Shaders\PathTracingTaa.hlsl" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Direct3D.D3D12">
@@ -178,15 +223,21 @@
     <Error Condition="!Exists('$(ProjectDir)ThirdParty\assimp\include\assimp\Importer.hpp')" Text="ThirdParty\assimp is missing." />
     <Error Condition="'$(D3D12LookDevPtWithDlss)'=='1' And !Exists('$(StreamlineRoot)\include\sl.h')" Text="ThirdParty\Streamline is missing. Run git submodule update --init --recursive or build with /p:EnableDLSS=false." />
     <Error Condition="'$(D3D12LookDevPtWithDlss)'=='1' And !Exists('$(DlssRoot)\include\nvsdk_ngx.h')" Text="ThirdParty\DLSS is missing. Run git submodule update --init --recursive or build with /p:EnableDLSS=false." />
+    <Error Condition="'$(D3D12LookDevPtWithNrd)'=='1' And !Exists('$(NrdRoot)\Include\NRD.h')" Text="ThirdParty\NRD is missing. Run git submodule update --init --recursive or build with /p:EnableNRD=false." />
+    <Warning Condition="'$(D3D12LookDevPtRtxdiRequested)'=='1' And '$(D3D12LookDevPtWithRtxdi)'!='1'" Text="EnableRTXDI was requested, but the pinned RTXDI v3.0.0 runtime was not found under $(RtxdiRuntimeRoot). Building the explicit Baseline PT fallback instead." />
+    <Message Condition="'$(D3D12LookDevPtWithRtxdi)'=='1'" Importance="high" Text="RTXDI v3.0.0 ReSTIR DI enabled. ReSTIR GI/PT remains on the Baseline PT fallback." />
   </Target>
   <Target Name="BuildThirdParty" BeforeTargets="ClCompile">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)BuildThirdParty.ps1&quot; -AssimpRoot &quot;$(AssimpRoot)&quot; -AssimpBuildRoot &quot;$(AssimpBuildRoot)&quot; -AssimpLibDir &quot;$(AssimpLibDir)&quot; -AssimpZlibDir &quot;$(AssimpZlibDir)&quot; -AssimpLibName &quot;$(AssimpLibName)&quot; -AssimpZlibName &quot;$(AssimpZlibName)&quot; -DirectXTexProject &quot;$(DirectXTexProject)&quot; -DirectXTexLibDir &quot;$(DirectXTexLibDir)&quot; -MSBuildPath &quot;$(MSBuildToolsPath)\MSBuild.exe&quot; -Configuration &quot;$(Configuration)&quot; -VisualStudioVersion &quot;$(VisualStudioVersion)&quot;" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)BuildThirdParty.ps1&quot; -AssimpRoot &quot;$(AssimpRoot)&quot; -AssimpBuildRoot &quot;$(AssimpBuildRoot)&quot; -AssimpLibDir &quot;$(AssimpLibDir)&quot; -AssimpZlibDir &quot;$(AssimpZlibDir)&quot; -AssimpLibName &quot;$(AssimpLibName)&quot; -AssimpZlibName &quot;$(AssimpZlibName)&quot; -DirectXTexProject &quot;$(DirectXTexProject)&quot; -DirectXTexLibDir &quot;$(DirectXTexLibDir)&quot; -NrdRoot &quot;$(NrdRoot)&quot; -NrdBuildRoot &quot;$(NrdBuildRoot)&quot; -NrdLibDir &quot;$(NrdLibDir)&quot; -NrdLibName &quot;$(NrdLibName)&quot; -EnableNRD &quot;$(D3D12LookDevPtWithNrd)&quot; -RtxdiRuntimeRoot &quot;$(RtxdiRuntimeRoot)&quot; -RtxdiBuildRoot &quot;$(RtxdiBuildRoot)&quot; -RtxdiLibDir &quot;$(RtxdiLibDir)&quot; -RtxdiLibName &quot;$(RtxdiLibName)&quot; -EnableRTXDI &quot;$(D3D12LookDevPtWithRtxdi)&quot; -MSBuildPath &quot;$(MSBuildToolsPath)\MSBuild.exe&quot; -Configuration &quot;$(Configuration)&quot; -VisualStudioVersion &quot;$(VisualStudioVersion)&quot;" />
   </Target>
-  <Target Name="CompileShaders" BeforeTargets="ClCompile" Inputs="Shaders\PathTracingABI.hlsli;Shaders\PathTracing.hlsl;Shaders\PathTracingReSTIR.hlsl;Shaders\PathTracingReSTIRDI.hlsl;Shaders\PathTracingReSTIRCombined.hlsl;Shaders\ReSTIRResolve.hlsl;Shaders\PathTracingDenoise.hlsl" Outputs="$(CompiledShaderDir)PathTracing.lib.cso;$(CompiledShaderDir)PathTracingReSTIR.lib.cso;$(CompiledShaderDir)PathTracingReSTIRDI.lib.cso;$(CompiledShaderDir)PathTracingReSTIRCombined.lib.cso;$(CompiledShaderDir)ReSTIRResolve.cso;$(CompiledShaderDir)ReSTIRResolveDI.cso;$(CompiledShaderDir)PathTracingDenoiseTemporal.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous0.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous1.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous2.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous3.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous4.cso;$(CompiledShaderDir)PathTracingDenoiseComposite.cso">
+  <Target Name="WriteShaderBuildConfiguration" BeforeTargets="CompileShaders">
+    <WriteLinesToFile File="$(IntDir)ShaderBuildConfiguration.txt" Lines="NRD=$(D3D12LookDevPtWithNrd);RTXDI=$(D3D12LookDevPtWithRtxdi)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+  <Target Name="CompileShaders" BeforeTargets="ClCompile" Inputs="$(IntDir)ShaderBuildConfiguration.txt;Shaders\PathTracingSceneConstants.hlsli;Shaders\PathTracingSampling.hlsli;Shaders\PathTracingQualityCounters.hlsli;Shaders\PathTracingABI.hlsli;Shaders\PathTracing.hlsl;Shaders\PathTracingReSTIR.hlsl;Shaders\PathTracingReSTIRDI.hlsl;Shaders\PathTracingReSTIRCombined.hlsl;Shaders\ReSTIRResolve.hlsl;Shaders\PathTracingDenoise.hlsl;Shaders\PathTracingNrd.hlsl;Shaders\PathTracingTaa.hlsl;Shaders\PathTracingQualityCounters.hlsl" Outputs="$(CompiledShaderDir)PathTracing.lib.cso;$(CompiledShaderDir)PathTracingReSTIR.lib.cso;$(CompiledShaderDir)PathTracingReSTIRDI.lib.cso;$(CompiledShaderDir)PathTracingReSTIRCombined.lib.cso;$(CompiledShaderDir)RtxdiDiCandidate.cso;$(CompiledShaderDir)RtxdiDiTemporal.cso;$(CompiledShaderDir)RtxdiDiSpatial.cso;$(CompiledShaderDir)RtxdiDiShade.cso;$(CompiledShaderDir)PathTracingDenoiseTemporal.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous0.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous1.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous2.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous3.cso;$(CompiledShaderDir)PathTracingDenoiseAtrous4.cso;$(CompiledShaderDir)PathTracingDenoiseComposite.cso;$(CompiledShaderDir)PathTracingNrdPrepare.cso;$(CompiledShaderDir)PathTracingNrdComposite.cso;$(CompiledShaderDir)PathTracingFinalTaa.cso;$(CompiledShaderDir)PathTracingQualityCounters.cso">
     <MakeDir Directories="$(CompiledShaderDir)" />
     <Error Condition="!Exists('$(DxcExe)')" Text="DXC was not found at $(DxcExe). Restore NuGet packages first." />
     <PropertyGroup>
-      <DxcCommon>-HV 2021 -I &quot;$(ProjectDir)Shaders&quot;</DxcCommon>
+      <DxcCommon>-HV 2021 -D D3D12LOOKDEVPT_WITH_NRD=$(D3D12LookDevPtWithNrd) -D D3D12LOOKDEVPT_WITH_RTXDI=$(D3D12LookDevPtWithRtxdi) -I &quot;$(ProjectDir)Shaders&quot; $(RtxdiDxcInclude)</DxcCommon>
       <DxcDebug Condition="'$(Configuration)'=='Debug'">-Zi -Qembed_debug -Od</DxcDebug>
       <DxcDebug Condition="'$(Configuration)'!='Debug'">-O3</DxcDebug>
     </PropertyGroup>
@@ -194,8 +245,10 @@
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -T lib_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingReSTIR.lib.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingReSTIR.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -T lib_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingReSTIRDI.lib.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingReSTIRDI.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -T lib_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingReSTIRCombined.lib.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingReSTIRCombined.hlsl&quot;" />
-    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RestirTemporalSpatialCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)ReSTIRResolve.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
-    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RestirTemporalSpatialDICS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)ReSTIRResolveDI.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RtxdiDiCandidateCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)RtxdiDiCandidate.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RtxdiDiTemporalCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)RtxdiDiTemporal.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RtxdiDiSpatialCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)RtxdiDiSpatial.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E RtxdiDiShadeCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)RtxdiDiShade.cso&quot; &quot;$(ProjectDir)Shaders\ReSTIRResolve.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseTemporalCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseTemporal.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseAtrous0CS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseAtrous0.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseAtrous1CS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseAtrous1.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
@@ -203,6 +256,10 @@
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseAtrous3CS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseAtrous3.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseAtrous4CS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseAtrous4.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
     <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E DenoiseCompositeCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingDenoiseComposite.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingDenoise.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E NrdPrepareCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingNrdPrepare.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingNrd.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E NrdCompositeCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingNrdComposite.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingNrd.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E FinalTaaCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingFinalTaa.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingTaa.hlsl&quot;" />
+    <Exec Command="&quot;$(DxcExe)&quot; $(DxcCommon) $(DxcDebug) -E QualityCountersCS -T cs_6_6 -Fo &quot;$(CompiledShaderDir)PathTracingQualityCounters.cso&quot; &quot;$(ProjectDir)Shaders\PathTracingQualityCounters.hlsl&quot;" />
   </Target>
   <Target Name="CopyAgilitySdk" AfterTargets="Build">
     <MakeDir Directories="$(OutDir)D3D12" />

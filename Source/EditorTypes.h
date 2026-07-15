@@ -1,5 +1,7 @@
 #pragma once
 
+#include "QualitySettings.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +151,7 @@ struct ProjectFile
     LookDevEnvironment lookDevEnvironment;
     LookDevViewSettings lookDevViewSettings;
     LookDevShadowSettings lookDevShadowSettings;
+    QualitySettings qualitySettings;
     std::vector<MaterialAssignment> materialAssignments;
 };
 }

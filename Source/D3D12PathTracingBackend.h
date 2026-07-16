@@ -788,6 +788,7 @@ private:
     void InitializeImGui();
     void ShutdownImGui();
     void BuildUI();
+    void BuildWindowMenu();
     void BuildRendererStatsUI();
     void ResetLight();
     void ResetCameraView();
@@ -939,4 +940,19 @@ private:
     bool m_benchmarkFinished = false;
     int m_displayResolutionPreset = 1;
     std::string m_mcpUiDiagnostics;
+    struct EditorWindowVisibility
+    {
+        bool viewport = true;
+        bool scene = true;
+        bool material = true;
+        bool lighting = true;
+        bool pathTracing = true;
+        bool denoise = true;
+        bool restir = true;
+        bool diagnostics = true;
+        bool mcpServer = true;
+    };
+    EditorWindowVisibility m_editorWindows;
+    bool m_renderOnlyMode = false;
+    bool m_resetDockLayoutRequested = false;
 };

@@ -40,6 +40,8 @@ DXR path tracing + SurfaceGuides
   -> tone map
 ```
 
+For a diagram-led explanation of why each stage exists, how one pixel's ray path is evaluated, how Surface Guides and history flow between frames, and where to start reading the implementation, see the [Rendering Pipeline Learning Guide](docs/rendering-pipeline.md).
+
 When selected, `reference_still` configures Baseline MIS, Russian roulette, unclamped float32 accumulation, and tone mapping. RTXDI, contribution compression, denoising, and final TAA are disabled for its final output.
 
 The four saved render-mode names remain compatible, but their current effective implementations are:
@@ -102,9 +104,13 @@ Missing quality members preserve defaults so older projects still load. Schema-v
 
 The app starts at 1920 x 1080. The first frame creates a main ImGui DockSpace with panels for `Viewport`, `Scene`, `Material`, `Lighting`, `Path Tracing`, `ReSTIR`, `Denoise`, `Diagnostics / Stats`, and `MCP Server`. UI text uses an 18 px default font with scaled spacing. The central dock node is pass-through so the DXR output remains visible behind docked tools. The material panel has `Properties`, `Textures`, `Variants`, and `Presets` tabs for PBR factor edits, texture slot overrides, A/B review snapshots, user presets, and material focus display.
 
+The `Window` menu toggles every panel independently. `Show All Panels` reopens them, while `Reset Default Layout` reopens every panel and rebuilds the default docking layout. `Render Only Mode` or `F10` disables the ImGui menu/panels and skips the GPU UI draw so the DXR output fills the complete client area. Press `F10` again to restore the UI.
+
 `Diagnostics / Stats` shows aggregate GPU path-trace, ReSTIR, denoise, copy, and UI timings; frame/history VRAM; active denoiser; history state; and the effective secondary shading rate. Closed panels skip their content construction, and scene/material usage counts are cached rather than rebuilt every frame.
 
 Changing the display resolution resizes the DXGI swapchain, RTVs, DXR output, accumulation, reservoir, and denoise resources together so ImGui rendering and hit testing stay in sync.
+
+An XInput-compatible gamepad can navigate the rendered scene whenever the app is in the foreground, including in Render Only Mode. The left stick moves, the right stick looks around, LT/RT moves down/up, and either clicking the left stick or holding RB enables fast movement. A newly connected controller is usable immediately with the standard zero-centered XInput stick ranges and radial deadzones. The `Scene` panel reports the active controller and provides enable, look-speed, Y-axis inversion, and neutral recalibration controls. If unusual hardware drift exceeds the standard deadzone, release both sticks before selecting `Recalibrate Gamepad Neutral`; `Use Standard Center` cancels a bad calibration. Trigger thresholds are applied automatically, and keyboard and mouse controls remain available at the same time.
 
 ## MCP / Action Layer
 

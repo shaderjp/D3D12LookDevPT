@@ -40,6 +40,8 @@ DXR path tracing + SurfaceGuides
   -> tone map
 ```
 
+各段階が必要な理由、1 pixel の ray 経路、Surface Guides と history の流れ、実装コードの読み方は [レンダリングパイプライン学習ガイド](docs/rendering-pipeline.ja.md) で図解しています。
+
 `reference_still` を選択すると、Baseline MIS、Russian roulette、clamp しない float32 accumulation、tone mapping が設定されます。最終出力には RTXDI、contribution compression、denoiser、Final TAA を適用しません。
 
 保存済み project との互換性のため 4 つの render mode 名を維持していますが、現在の実効処理は次のとおりです。
@@ -235,9 +237,11 @@ GPU timestamp は Path Trace、ReSTIR candidate / temporal / spatial / shade / p
 
 UI は 18 px の default font と拡大済み spacing を使います。`Material` panel は `Properties`、`Textures`、`Variants`、`Presets` の tab 構成で、PBR factor、texture slot override、A/B 比較 snapshot、user preset、material focus 表示を操作できます。表示解像度を変更すると、DXGI swapchain、RTV、DXR output、accumulation、reservoir、denoise resource をまとめて resize します。
 
+`Window` menu では各 panel を個別に ON / OFF でき、`Show All Panels` ですべて再表示、`Reset Default Layout` で全 panel の再表示と既定 docking 配置の再構築を行えます。`Render Only Mode` または `F10` を使うと ImGui の menu / panel と GPU UI draw を停止し、DXR 出力を client area 全体へ表示します。もう一度 `F10` を押すと UI に戻ります。
+
 `Diagnostics / Stats` は Path Trace、ReSTIR、Denoise、Copy、UI の集約 GPU 時間、frame / history VRAM、active denoiser、history 状態、実効 secondary shading rate を表示します。閉じた panel の内容は構築せず、scene / material usage count は毎 frame 再走査せず cache します。詳細な stage 別時間は benchmark output に記録されます。
 
-WASD / QE / Shift による camera 移動は、D3D12LookDevPT の window が foreground のときだけ有効です。
+WASD / QE / Shift による camera 移動は、D3D12LookDevPT の window が foreground のときだけ有効です。XInput 対応 gamepad も自動検出され、Render Only Mode を含めて左 stick で移動、右 stick で視点操作、LT / RT で下降 / 上昇、左 stick 押し込みまたは RB で高速移動できます。接続直後から標準の zero-centered XInput range と radial deadzone で操作できます。`Scene` panel には接続状態、有効化、視点速度、Y 軸反転、`Recalibrate Gamepad Neutral`、`Use Standard Center` を表示します。標準 deadzone を超える特殊な drift がある場合のみ、両 stick を離して再 calibration してください。誤った位置を中心として登録した場合は `Use Standard Center` で解除できます。trigger には threshold を適用し、keyboard / mouse と併用できます。
 
 ## MCP Server
 

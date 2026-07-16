@@ -64,7 +64,7 @@ namespace
         return std::filesystem::path(path.data()).parent_path().wstring();
     }
 
-    void SubmitMainDockSpace()
+    void SubmitMainDockSpace(bool resetDefaultLayout)
     {
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -93,37 +93,36 @@ namespace
         constexpr ImGuiDockNodeFlags DockspaceFlags = ImGuiDockNodeFlags_PassthruCentralNode;
 
         static bool s_defaultDockLayoutInitialized = false;
-        if (!s_defaultDockLayoutInitialized)
+        const bool buildDefaultLayout = resetDefaultLayout ||
+            (!s_defaultDockLayoutInitialized && ImGui::DockBuilderGetNode(dockspaceId) == nullptr);
+        s_defaultDockLayoutInitialized = true;
+        if (buildDefaultLayout)
         {
-            s_defaultDockLayoutInitialized = true;
-            if (ImGui::DockBuilderGetNode(dockspaceId) == nullptr)
-            {
-                ImGui::DockBuilderRemoveNode(dockspaceId);
-                ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace | DockspaceFlags);
-                ImGui::DockBuilderSetNodePos(dockspaceId, viewport->WorkPos);
-                ImGui::DockBuilderSetNodeSize(dockspaceId, viewport->WorkSize);
+            ImGui::DockBuilderRemoveNode(dockspaceId);
+            ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace | DockspaceFlags);
+            ImGui::DockBuilderSetNodePos(dockspaceId, viewport->WorkPos);
+            ImGui::DockBuilderSetNodeSize(dockspaceId, viewport->WorkSize);
 
-                ImGuiID centerId = dockspaceId;
-                ImGuiID leftId = ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Left, 0.28f, nullptr, &centerId);
-                ImGuiID rightId = ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Right, 0.32f, nullptr, &centerId);
+            ImGuiID centerId = dockspaceId;
+            ImGuiID leftId = ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Left, 0.28f, nullptr, &centerId);
+            ImGuiID rightId = ImGui::DockBuilderSplitNode(centerId, ImGuiDir_Right, 0.32f, nullptr, &centerId);
 
-                ImGuiID leftBottomId = ImGui::DockBuilderSplitNode(leftId, ImGuiDir_Down, 0.38f, nullptr, &leftId);
-                ImGuiID leftMiddleId = ImGui::DockBuilderSplitNode(leftId, ImGuiDir_Down, 0.48f, nullptr, &leftId);
+            ImGuiID leftBottomId = ImGui::DockBuilderSplitNode(leftId, ImGuiDir_Down, 0.38f, nullptr, &leftId);
+            ImGuiID leftMiddleId = ImGui::DockBuilderSplitNode(leftId, ImGuiDir_Down, 0.48f, nullptr, &leftId);
 
-                ImGuiID rightBottomId = ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.34f, nullptr, &rightId);
-                ImGuiID rightMiddleId = ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.50f, nullptr, &rightId);
+            ImGuiID rightBottomId = ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.34f, nullptr, &rightId);
+            ImGuiID rightMiddleId = ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.50f, nullptr, &rightId);
 
-                ImGui::DockBuilderDockWindow("Viewport", leftId);
-                ImGui::DockBuilderDockWindow("Scene", leftMiddleId);
-                ImGui::DockBuilderDockWindow("Material", leftBottomId);
-                ImGui::DockBuilderDockWindow("Lighting", leftBottomId);
-                ImGui::DockBuilderDockWindow("Path Tracing", rightId);
-                ImGui::DockBuilderDockWindow("ReSTIR", rightMiddleId);
-                ImGui::DockBuilderDockWindow("Denoise", rightBottomId);
-                ImGui::DockBuilderDockWindow("Diagnostics / Stats", rightBottomId);
-                ImGui::DockBuilderDockWindow("MCP Server", rightBottomId);
-                ImGui::DockBuilderFinish(dockspaceId);
-            }
+            ImGui::DockBuilderDockWindow("Viewport", leftId);
+            ImGui::DockBuilderDockWindow("Scene", leftMiddleId);
+            ImGui::DockBuilderDockWindow("Material", leftBottomId);
+            ImGui::DockBuilderDockWindow("Lighting", leftBottomId);
+            ImGui::DockBuilderDockWindow("Path Tracing", rightId);
+            ImGui::DockBuilderDockWindow("ReSTIR", rightMiddleId);
+            ImGui::DockBuilderDockWindow("Denoise", rightBottomId);
+            ImGui::DockBuilderDockWindow("Diagnostics / Stats", rightBottomId);
+            ImGui::DockBuilderDockWindow("MCP Server", rightBottomId);
+            ImGui::DockBuilderFinish(dockspaceId);
         }
 
         ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), DockspaceFlags);
@@ -7166,17 +7165,28 @@ void D3D12PathTracingBackend::PopulateCommandList()
     CopyOutputToBackBuffer();
     WriteGpuTimestamp(GpuTimestampAfterCopy);
 
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), m_frameIndex, m_rtvDescriptorSize);
-    auto toRenderTarget = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    m_commandList->ResourceBarrier(1, &toRenderTarget);
-    m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+    if (m_renderOnlyMode)
+    {
+        auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(
+            m_renderTargets[m_frameIndex].Get(),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PRESENT);
+        m_commandList->ResourceBarrier(1, &toPresent);
+    }
+    else
+    {
+        CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_rtvHeap->GetCPUDescriptorHandleForHeapStart(), m_frameIndex, m_rtvDescriptorSize);
+        auto toRenderTarget = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        m_commandList->ResourceBarrier(1, &toRenderTarget);
+        m_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
 
-    ID3D12DescriptorHeap* imguiHeaps[] = { m_imguiDescriptorHeap.Get() };
-    m_commandList->SetDescriptorHeaps(_countof(imguiHeaps), imguiHeaps);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_commandList.Get());
+        ID3D12DescriptorHeap* imguiHeaps[] = { m_imguiDescriptorHeap.Get() };
+        m_commandList->SetDescriptorHeaps(_countof(imguiHeaps), imguiHeaps);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_commandList.Get());
 
-    auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-    m_commandList->ResourceBarrier(1, &toPresent);
+        auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(m_renderTargets[m_frameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+        m_commandList->ResourceBarrier(1, &toPresent);
+    }
     WriteGpuTimestamp(GpuTimestampFrameEnd);
     ResolveGpuTimingQueries();
     ThrowIfFailed(m_commandList->Close());
@@ -7832,11 +7842,58 @@ void D3D12PathTracingBackend::ReadbackGpuTimingQueries(UINT frameIndex)
     CompleteBenchmarkFrame(frameContext, timing);
 }
 
+void D3D12PathTracingBackend::BuildWindowMenu()
+{
+    if (!ImGui::BeginMenu("Window"))
+    {
+        return;
+    }
+
+    ImGui::MenuItem("Viewport", nullptr, &m_editorWindows.viewport);
+    ImGui::MenuItem("Scene", nullptr, &m_editorWindows.scene);
+    ImGui::MenuItem("Material", nullptr, &m_editorWindows.material);
+    ImGui::MenuItem("Lighting", nullptr, &m_editorWindows.lighting);
+    ImGui::MenuItem("Path Tracing", nullptr, &m_editorWindows.pathTracing);
+    ImGui::MenuItem("Denoise", nullptr, &m_editorWindows.denoise);
+    ImGui::MenuItem("ReSTIR", nullptr, &m_editorWindows.restir);
+    ImGui::MenuItem("Diagnostics / Stats", nullptr, &m_editorWindows.diagnostics);
+    ImGui::MenuItem("MCP Server", nullptr, &m_editorWindows.mcpServer);
+
+    ImGui::Separator();
+    if (ImGui::MenuItem("Show All Panels"))
+    {
+        m_editorWindows = {};
+    }
+    if (ImGui::MenuItem("Reset Default Layout"))
+    {
+        m_editorWindows = {};
+        m_resetDockLayoutRequested = true;
+    }
+
+    ImGui::Separator();
+    if (ImGui::MenuItem("Render Only Mode", "F10"))
+    {
+        m_renderOnlyMode = true;
+    }
+    ImGui::EndMenu();
+}
+
 void D3D12PathTracingBackend::BuildUI()
 {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+
+    if (ImGui::IsKeyPressed(ImGuiKey_F10, false))
+    {
+        m_renderOnlyMode = !m_renderOnlyMode;
+    }
+
+    if (m_renderOnlyMode)
+    {
+        ImGui::Render();
+        return;
+    }
 
     if (ImGui::BeginMainMenuBar())
     {
@@ -7875,14 +7932,19 @@ void D3D12PathTracingBackend::BuildUI()
             }
             ImGui::EndMenu();
         }
+        BuildWindowMenu();
         ImGui::EndMainMenuBar();
     }
 
-    SubmitMainDockSpace();
+    const bool resetDefaultLayout = m_resetDockLayoutRequested;
+    m_resetDockLayoutRequested = false;
+    SubmitMainDockSpace(resetDefaultLayout);
 
+    if (m_editorWindows.viewport)
+    {
     ImGui::SetNextWindowPos(ImVec2(24.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 340.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Viewport"))
+    if (ImGui::Begin("Viewport", &m_editorWindows.viewport))
     {
     ImGui::PushItemWidth(250.0f);
     ImGui::TextUnformatted("D3D12LookDevPT");
@@ -7953,10 +8015,13 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.scene)
+    {
     ImGui::SetNextWindowPos(ImVec2(400.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 380.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Scene"))
+    if (ImGui::Begin("Scene", &m_editorWindows.scene))
     {
     ImGui::PushItemWidth(240.0f);
     ImGui::Text("Meshes: %zu", m_scene.draws.size());
@@ -7988,13 +8053,62 @@ void D3D12PathTracingBackend::BuildUI()
     if (ImGui::SliderFloat("Move Speed", &m_baseMoveSpeed, 0.1f, 50.0f, "%.1f")) m_camera.SetMoveSpeeds(m_baseMoveSpeed, m_fastMoveSpeed);
     if (ImGui::SliderFloat("Fast Speed", &m_fastMoveSpeed, 0.1f, 100.0f, "%.1f")) m_camera.SetMoveSpeeds(m_baseMoveSpeed, m_fastMoveSpeed);
     if (ImGui::Button("Reset Camera Speed")) ResetCameraSpeeds();
+    ImGui::SeparatorText("XInput Gamepad");
+    bool gamepadEnabled = m_camera.IsGamepadEnabled();
+    if (ImGui::Checkbox("Enable Gamepad Navigation", &gamepadEnabled))
+    {
+        m_camera.SetGamepadEnabled(gamepadEnabled);
+    }
+    if (gamepadEnabled)
+    {
+        if (m_camera.IsGamepadConnected())
+        {
+            if (m_camera.IsGamepadCalibrating())
+            {
+                ImGui::Text("Status: Controller %u calibrating...", m_camera.GetGamepadIndex() + 1u);
+                ImGui::TextWrapped("Release both sticks and keep them centered briefly.");
+            }
+            else
+            {
+                ImGui::Text("Status: Controller %u connected", m_camera.GetGamepadIndex() + 1u);
+            }
+        }
+        else
+        {
+            ImGui::TextUnformatted("Status: Waiting for an XInput controller...");
+        }
+
+        float gamepadLookSpeed = m_camera.GetGamepadLookSpeed();
+        if (ImGui::SliderFloat("Gamepad Look Speed", &gamepadLookSpeed, 0.25f, 6.0f, "%.2f rad/s"))
+        {
+            m_camera.SetGamepadLookSpeed(gamepadLookSpeed);
+        }
+        bool invertGamepadY = m_camera.GetGamepadInvertY();
+        if (ImGui::Checkbox("Invert Gamepad Look Y", &invertGamepadY))
+        {
+            m_camera.SetGamepadInvertY(invertGamepadY);
+        }
+        if (ImGui::Button("Recalibrate Gamepad Neutral"))
+        {
+            m_camera.RecalibrateGamepad();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Use Standard Center"))
+        {
+            m_camera.UseDefaultGamepadCenter();
+        }
+        ImGui::TextWrapped("Left stick: move  Right stick: look  LT/RT: down/up  LS click or RB: fast move");
+    }
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.material)
+    {
     ImGui::SetNextWindowPos(ImVec2(24.0f, 340.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 380.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Material"))
+    if (ImGui::Begin("Material", &m_editorWindows.material))
     {
     ImGui::PushItemWidth(250.0f);
     if (m_scene.materials.empty())
@@ -8303,10 +8417,13 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.lighting)
+    {
     ImGui::SetNextWindowPos(ImVec2(400.0f, 370.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 430.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Lighting"))
+    if (ImGui::Begin("Lighting", &m_editorWindows.lighting))
     {
     ImGui::PushItemWidth(240.0f);
     auto resetLightingSettings = [&]()
@@ -8340,10 +8457,13 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.pathTracing)
+    {
     ImGui::SetNextWindowPos(ImVec2(760.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 380.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Path Tracing"))
+    if (ImGui::Begin("Path Tracing", &m_editorWindows.pathTracing))
     {
     ImGui::PushItemWidth(240.0f);
     if (ImGui::SliderInt("Samples / Frame", &m_giSamplesPerFrame, 1, 8)) { InvalidateHistory(rb::FrameChangeMask::Backend); m_projectDirty = true; }
@@ -8362,10 +8482,13 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.denoise)
+    {
     ImGui::SetNextWindowPos(ImVec2(760.0f, 370.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 620.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Denoise"))
+    if (ImGui::Begin("Denoise", &m_editorWindows.denoise))
     {
     ImGui::PushItemWidth(240.0f);
     auto resetDenoiseSettings = [&]()
@@ -8508,10 +8631,13 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
+    if (m_editorWindows.restir)
+    {
     ImGui::SetNextWindowPos(ImVec2(1120.0f, 48.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 400.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("ReSTIR"))
+    if (ImGui::Begin("ReSTIR", &m_editorWindows.restir))
     {
     ImGui::PushItemWidth(240.0f);
     if (UsesRestirReuse(m_mode))
@@ -8564,6 +8690,7 @@ void D3D12PathTracingBackend::BuildUI()
     ImGui::PopItemWidth();
     }
     ImGui::End();
+    }
 
     BuildRendererStatsUI();
     BuildMcpServerUI();
@@ -8572,9 +8699,14 @@ void D3D12PathTracingBackend::BuildUI()
 
 void D3D12PathTracingBackend::BuildRendererStatsUI()
 {
+    if (!m_editorWindows.diagnostics)
+    {
+        return;
+    }
+
     ImGui::SetNextWindowPos(ImVec2(1120.0f, 390.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(440.0f, 400.0f), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Diagnostics / Stats"))
+    if (!ImGui::Begin("Diagnostics / Stats", &m_editorWindows.diagnostics))
     {
         ImGui::End();
         return;
@@ -8653,9 +8785,14 @@ void D3D12PathTracingBackend::BuildRendererStatsUI()
 
 void D3D12PathTracingBackend::BuildMcpServerUI()
 {
+    if (!m_editorWindows.mcpServer)
+    {
+        return;
+    }
+
     ImGui::SetNextWindowPos(ImVec2(1120.0f, 560.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460.0f, 430.0f), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("MCP Server"))
+    if (!ImGui::Begin("MCP Server", &m_editorWindows.mcpServer))
     {
         ImGui::End();
         return;

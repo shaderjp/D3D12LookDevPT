@@ -52,6 +52,7 @@ int Win32Application::Run(DXSample* pSample, HINSTANCE hInstance, int nCmdShow)
         nullptr,        // We aren't using menus.
         hInstance,
         pSample);
+    DragAcceptFiles(m_hwnd, TRUE);
 
     // Initialize the sample. OnInit is defined in each child-implementation of DXSample.
     pSample->OnInit();
@@ -114,6 +115,7 @@ LRESULT CALLBACK Win32Application::WindowProc(HWND hWnd, UINT message, WPARAM wP
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
     case WM_MOUSEMOVE:
+    case WM_DROPFILES:
         if (pSample)
         {
             pSample->OnWindowMessage(message, wParam, lParam);

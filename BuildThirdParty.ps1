@@ -24,6 +24,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Visual Studio may ship a newer CMake than the one on PATH. In particular,
+# VS 18 projects require the bundled generator until the system CMake is
+# upgraded. Resolve it from the MSBuild path so command-line Debug builds use
+# the same toolchain as the IDE.
+$CMakePath = 'cmake'
+$msbuildBin = Split-Path -Parent $MSBuildPath
+$visualStudioRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $msbuildBin))
+$bundledCMake = Join-Path $visualStudioRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+if (Test-Path -LiteralPath $bundledCMake) {
+    $CMakePath = $bundledCMake
+}
+
 function Invoke-WithMutex {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -60,7 +72,7 @@ function Copy-FirstMatch {
 }
 
 function Get-CMakeGeneratorArgs {
-    $help = cmake --help 2>$null
+    $help = & $CMakePath --help 2>$null
     if ($VisualStudioVersion -like '18.*' -and $help -match 'Visual Studio 18 2026') {
         return @('-G', 'Visual Studio 18 2026', '-A', 'x64')
     }
@@ -81,7 +93,8 @@ function Get-NormalizedPath {
 function Test-CMakeCacheMatchesSource {
     param(
         [Parameter(Mandatory = $true)][string]$CachePath,
-        [Parameter(Mandatory = $true)][string]$SourceRoot
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [string]$ExpectedGenerator = ''
     )
 
     if (!(Test-Path -LiteralPath $CachePath)) {
@@ -95,17 +108,28 @@ function Test-CMakeCacheMatchesSource {
     }
 
     $cachedSource = $line.Substring($prefix.Length)
-    return (Get-NormalizedPath $cachedSource) -ieq (Get-NormalizedPath $SourceRoot)
+    if ((Get-NormalizedPath $cachedSource) -ine (Get-NormalizedPath $SourceRoot)) {
+        return $false
+    }
+    if ($ExpectedGenerator) {
+        $generatorPrefix = 'CMAKE_GENERATOR:INTERNAL='
+        $generatorLine = Get-Content -LiteralPath $CachePath | Where-Object { $_.StartsWith($generatorPrefix, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if (!$generatorLine -or $generatorLine.Substring($generatorPrefix.Length) -ine $ExpectedGenerator) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Reset-AssimpBuildRootIfStale {
     param(
         [Parameter(Mandatory = $true)][string]$BuildRoot,
         [Parameter(Mandatory = $true)][string]$SourceRoot,
-        [Parameter(Mandatory = $true)][string]$CachePath
+        [Parameter(Mandatory = $true)][string]$CachePath,
+        [Parameter(Mandatory = $true)][string]$ExpectedGenerator
     )
 
-    if (Test-CMakeCacheMatchesSource -CachePath $CachePath -SourceRoot $SourceRoot) {
+    if (Test-CMakeCacheMatchesSource -CachePath $CachePath -SourceRoot $SourceRoot -ExpectedGenerator $ExpectedGenerator) {
         return
     }
 
@@ -137,10 +161,10 @@ Invoke-WithMutex -Name "Local\D3D12LookDevPT-Assimp-$Configuration" -Body {
     $assimpNormalized = Join-Path $AssimpLibDir $AssimpLibName
     $zlibNormalized = Join-Path $AssimpZlibDir $AssimpZlibName
 
-    Reset-AssimpBuildRootIfStale -BuildRoot $AssimpBuildRoot -SourceRoot $AssimpRoot -CachePath $cachePath
+    Reset-AssimpBuildRootIfStale -BuildRoot $AssimpBuildRoot -SourceRoot $AssimpRoot -CachePath $cachePath -ExpectedGenerator ($cmakeGeneratorArgs[1])
 
     if (!(Test-Path $cachePath) -or !(Test-Path $solutionPath)) {
-        cmake -S $AssimpRoot -B $AssimpBuildRoot @cmakeGeneratorArgs `
+        & $CMakePath -S $AssimpRoot -B $AssimpBuildRoot @cmakeGeneratorArgs `
             -DASSIMP_BUILD_TESTS=OFF `
             -DASSIMP_BUILD_ASSIMP_TOOLS=OFF `
             -DBUILD_SHARED_LIBS=OFF `
@@ -152,7 +176,7 @@ Invoke-WithMutex -Name "Local\D3D12LookDevPT-Assimp-$Configuration" -Body {
     }
 
     if (!(Test-Path $assimpNormalized) -or !(Test-Path $zlibNormalized)) {
-        cmake --build $AssimpBuildRoot --config $Configuration --target assimp --parallel
+        & $CMakePath --build $AssimpBuildRoot --config $Configuration --target assimp --parallel
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
@@ -184,7 +208,7 @@ if ($buildNrd) {
         if (!(Test-Path -LiteralPath $cachePath)) {
             New-Item -ItemType Directory -Force -Path $NrdBuildRoot | Out-Null
             New-Item -ItemType Directory -Force -Path $NrdLibDir | Out-Null
-            cmake -S $NrdRoot -B $NrdBuildRoot @cmakeGeneratorArgs `
+            & $CMakePath -S $NrdRoot -B $NrdBuildRoot @cmakeGeneratorArgs `
                 -DNRD_STATIC_LIBRARY=ON `
                 -DNRD_NRI=OFF `
                 -DNRD_EMBEDS_DXIL_SHADERS=ON `
@@ -199,7 +223,7 @@ if ($buildNrd) {
         }
 
         if (!(Test-Path -LiteralPath $nrdLib -PathType Leaf)) {
-            cmake --build $NrdBuildRoot --config $Configuration --target NRD --parallel
+            & $CMakePath --build $NrdBuildRoot --config $Configuration --target NRD --parallel
             if ($LASTEXITCODE -ne 0) {
                 exit $LASTEXITCODE
             }
@@ -210,26 +234,37 @@ if ($buildNrd) {
 $buildRtxdi = $EnableRTXDI -eq "1" -or $EnableRTXDI -ieq "true"
 if ($buildRtxdi) {
     Invoke-WithMutex -Name "Local\D3D12LookDevPT-RTXDI-$Configuration" -Body {
+        $rtxdiCmakeRoot = Join-Path $PSScriptRoot 'CMake\RtxdiRuntime'
         $rtxdiHeader = Join-Path $RtxdiRuntimeRoot 'Include\Rtxdi\RtxdiParameters.h'
         $rtxdiSource = Join-Path $RtxdiRuntimeRoot 'Source\ReSTIRDI.cpp'
         $rtxdiCmake = Join-Path $RtxdiRuntimeRoot 'CMakeLists.txt'
+        $rtxdiWrapperCmake = Join-Path $rtxdiCmakeRoot 'CMakeLists.txt'
         if (!$RtxdiRuntimeRoot -or !(Test-Path -LiteralPath $rtxdiHeader -PathType Leaf) -or
             !(Test-Path -LiteralPath $rtxdiSource -PathType Leaf) -or !(Test-Path -LiteralPath $rtxdiCmake -PathType Leaf)) {
             throw "RTXDI build was enabled without the pinned v3.0.0 runtime sources under ThirdParty\RTXDI\Libraries\Rtxdi."
+        }
+        if (!(Test-Path -LiteralPath $rtxdiWrapperCmake -PathType Leaf)) {
+            throw "The D3D12LookDevPT RTXDI CMake wrapper is missing: '$rtxdiWrapperCmake'."
         }
         if (!$RtxdiBuildRoot -or !$RtxdiLibDir) {
             throw "RTXDI build paths were not provided."
         }
 
         $rtxdiLib = Join-Path $RtxdiLibDir $RtxdiLibName
-        $cachePath = Join-Path $RtxdiBuildRoot 'CMakeCache.txt'
-        if ((Test-Path -LiteralPath $cachePath) -and !(Test-CMakeCacheMatchesSource -CachePath $cachePath -SourceRoot $RtxdiRuntimeRoot)) {
-            throw "RTXDI CMake cache points to a different source tree. Remove '$RtxdiBuildRoot' and rebuild."
+        # Older builds configured Libraries/Rtxdi directly. Use a nested build
+        # directory so those stale caches cannot poison the standalone wrapper
+        # and no user-owned build output needs to be deleted during migration.
+        $rtxdiStandaloneBuildRoot = Join-Path $RtxdiBuildRoot 'Standalone'
+        $cachePath = Join-Path $rtxdiStandaloneBuildRoot 'CMakeCache.txt'
+        if ((Test-Path -LiteralPath $cachePath) -and
+            !(Test-CMakeCacheMatchesSource -CachePath $cachePath -SourceRoot $rtxdiCmakeRoot -ExpectedGenerator ($cmakeGeneratorArgs[1]))) {
+            throw "RTXDI CMake cache points to a different wrapper or generator. Remove '$rtxdiStandaloneBuildRoot' and rebuild."
         }
         if (!(Test-Path -LiteralPath $cachePath)) {
-            New-Item -ItemType Directory -Force -Path $RtxdiBuildRoot | Out-Null
+            New-Item -ItemType Directory -Force -Path $rtxdiStandaloneBuildRoot | Out-Null
             New-Item -ItemType Directory -Force -Path $RtxdiLibDir | Out-Null
-            cmake -S $RtxdiRuntimeRoot -B $RtxdiBuildRoot @cmakeGeneratorArgs -Wno-dev `
+            & $CMakePath -S $rtxdiCmakeRoot -B $rtxdiStandaloneBuildRoot @cmakeGeneratorArgs -Wno-dev `
+                -DD3D12LOOKDEVPT_RTXDI_RUNTIME_ROOT="$RtxdiRuntimeRoot" `
                 -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$RtxdiLibDir" `
                 -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG="$RtxdiLibDir" `
                 -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE="$RtxdiLibDir"
@@ -239,7 +274,7 @@ if ($buildRtxdi) {
         }
 
         if (!(Test-Path -LiteralPath $rtxdiLib -PathType Leaf)) {
-            cmake --build $RtxdiBuildRoot --config $Configuration --target Rtxdi --parallel
+            & $CMakePath --build $rtxdiStandaloneBuildRoot --config $Configuration --target Rtxdi --parallel
             if ($LASTEXITCODE -ne 0) {
                 exit $LASTEXITCODE
             }

@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{15A4DCAA-8353-4E2D-BD34-8A1B40D347EA}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{3D4E673F-9C59-45A5-9CC0-D964B84AF6A4}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third Party">
+      <UniqueIdentifier>{D59FC168-674E-4D59-A234-B3896CF8A38C}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third Party\ImGui Sources">
+      <UniqueIdentifier>{CC0D95E8-DA8D-4DDB-AC03-1CC240148EC3}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third Party\TinyEXR Sources">
+      <UniqueIdentifier>{5C8ECE33-5A50-4D69-85AA-B8FD4E3643DC}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shaders">
+      <UniqueIdentifier>{87DB185E-BF60-4E9E-B84E-6432751B2354}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Build Scripts">
+      <UniqueIdentifier>{C4831EC7-812D-4205-A867-97C225A71519}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Configuration">
+      <UniqueIdentifier>{FB0AA459-A71A-4C1A-A1E4-682769F9F787}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Source\BenchmarkHarness.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\D3D12PathTracingBackend.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\DlssBackend.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\DXSample.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\FpsCamera.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\Main.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\McpDispatcher.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\McpServer.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\NrdBackend.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\PathTracingScene.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\PbrtSceneImporter.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\QualitySettingsJson.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\RtxdiBackend.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\SceneImporter.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\SimpleJson.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\stdafx.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\TextureLoader.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\TinyExrLoader.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="Source\Win32Application.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\imgui.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\imgui_draw.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\imgui_tables.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\imgui_widgets.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\backends\imgui_impl_dx12.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\imgui\backends\imgui_impl_win32.cpp"><Filter>Third Party\ImGui Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\deps\zstd\tinyexr_zstd.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_attr.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_b44.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_codec.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_color.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_convert.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_core.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_cpu.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_deep.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_deflate.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_fpnge.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_half.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_jph.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_jph_simd.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_jph_simd_neon.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_libdeflate.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_mip.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_piz.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_pxr24.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_reader.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_resize.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_rle.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_simd_neon.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_simd_x86.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_thread.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_tonemap.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_util_simd_neon.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_util_simd_x86.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_writer.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_zip.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+    <ClCompile Include="ThirdParty\tinyexr\src\exr_zstd.c"><Filter>Third Party\TinyEXR Sources</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Source\BenchmarkHarness.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\D3D12PathTracingBackend.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\DenoiseSettingsJson.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\DlssBackend.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\DXSample.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\DXSampleHelper.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\EditorTypes.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\FpsCamera.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\McpDispatcher.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\McpServer.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\NrdBackend.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\PathTracingScene.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\PbrtSceneImporter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\ProjectPath.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\QualitySettings.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\QualitySettingsJson.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\RenderStabilityTypes.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\RtxdiBackend.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\SceneImporter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\SceneTypes.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\SimpleJson.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\stdafx.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\TextureLoader.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\TinyExrLoader.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\TransientResourceAllocator.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="Source\Win32Application.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="BuildThirdParty.ps1"><Filter>Build Scripts</Filter></None>
+    <None Include="CMake\RtxdiRuntime\CMakeLists.txt"><Filter>Build Scripts</Filter></None>
+    <None Include="config\LocalMCPChatClient.mcp.json"><Filter>Configuration</Filter></None>
+    <None Include="imgui.ini"><Filter>Configuration</Filter></None>
+    <None Include="Shaders\PathTracing.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingABI.hlsli"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingDenoise.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingDlss.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingNrd.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingQualityCounters.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingQualityCounters.hlsli"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingReSTIR.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingReSTIRCombined.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingReSTIRDI.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingReSTIRPT.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingReSTIRPTCombined.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingSampling.hlsli"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingSceneConstants.hlsli"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingSecondaryWork.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\PathTracingTaa.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Shaders\ReSTIRResolve.hlsl"><Filter>Shaders</Filter></None>
+    <None Include="Scripts\TestLocalMcpChatClientIntegration.ps1"><Filter>Build Scripts</Filter></None>
+  </ItemGroup>
+</Project>

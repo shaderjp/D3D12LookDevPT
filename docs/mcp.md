@@ -19,12 +19,14 @@ The client should validate settings first, apply mutation tools, then read state
 - Endpoint: `http://127.0.0.1:<port>/mcp`
 - Default port: `8777`
 - Bind address: `127.0.0.1` only
-- Transport: Streamable HTTP-style JSON-RPC over `POST /mcp`
-- Protocol versions accepted: `2025-11-25`, `2025-06-18`
+- Transport: Streamable HTTP JSON-RPC, plus subscription SSE, over `POST /mcp`
+- Protocol versions accepted: `2026-07-28`, `2025-11-25`, `2025-06-18`
 - Authentication: `Authorization: Bearer <token>` is required
-- Session: `initialize` returns `MCP-Session-Id`; all later requests must send it
-- Server-Sent Events: not implemented; `GET /mcp` returns `405 Method Not Allowed`
-- Maximum HTTP request body: 16 MiB
+- Modern era (`2026-07-28`): stateless requests; no `initialize` or `MCP-Session-Id`
+- Legacy eras (`2025-11-25`, `2025-06-18`): `initialize` creates an `MCP-Session-Id`; sessions expire after 30 minutes idle
+- Server-Sent Events: `subscriptions/listen` uses an SSE response to `POST`; `GET /mcp` remains `405 Method Not Allowed`
+- Maximum HTTP request body: 16 MiB; both `Content-Length` and `Transfer-Encoding: chunked` are supported
+- Limits: 64 simultaneous connections, 16 simultaneous subscriptions, and 64 legacy sessions
 
 The bearer token and MCP settings are stored in:
 
@@ -34,7 +36,7 @@ The bearer token and MCP settings are stored in:
 
 This file is user-local. Do not copy the token into `.lookdevpt.json`, README files, screenshots, issue comments, or committed VS Code settings.
 
-The server accepts browser/client `Origin` values only when absent, `null`, `http://127.0.0.1:*`, or `http://localhost:*`. Other origins are rejected with `403`.
+The server accepts an absent `Origin`, or an HTTP origin whose parsed host is `127.0.0.1`, `localhost`, or `[::1]` (with an optional valid port). `Origin: null`, a non-loopback `Host`, and all other origins are rejected with `403`.
 
 ## Starting The Server
 
@@ -73,6 +75,8 @@ MCP reads use mutex-protected snapshots rather than walking renderer or scene da
 - `materials`, `project`, `scene/summary`, material variants, and presets are rebuilt only when their scene/project/catalog revisions change.
 - Debug-view, render-mode, and action-schema resources are generated from fixed metadata on demand.
 
+The same publication points drive `subscriptions/listen`. Notifications are coalesced by URI and snapshot revision, so state is published at no more than 30 Hz, stats/diagnostics at no more than 10 Hz, revision resources only when their serialized content changes, and capture index/latest when captures change.
+
 A read immediately following a mutation can therefore normally trail the renderer by one refresh interval. If a client must verify a value, read `get_state` again after that interval while the renderer is advancing frames. Mutation, validation, and capture operations are serialized through the main-thread queue; ordinary snapshot reads do not block renderer state mutation.
 
 ## VS Code Configuration
@@ -96,8 +100,7 @@ Example `.vscode/mcp.json`:
       "type": "http",
       "url": "http://127.0.0.1:8777/mcp",
       "headers": {
-        "Authorization": "Bearer ${input:lookdevpt-token}",
-        "MCP-Protocol-Version": "2025-11-25"
+        "Authorization": "Bearer ${input:lookdevpt-token}"
       }
     }
   }
@@ -110,72 +113,110 @@ Notes:
 
 - Start D3D12LookDevPT and its MCP server before starting the VS Code MCP entry.
 - If the token is regenerated in ImGui, restart the VS Code MCP server entry and enter the new token.
-- This server supports HTTP POST JSON-RPC. Clients that require SSE-only MCP will not work.
+- Let VS Code negotiate the protocol version and generate MCP routing headers. Do not pin `MCP-Protocol-Version` in `mcp.json`.
+- The subscription stream is a response to `POST subscriptions/listen`; the deprecated unsolicited `GET` stream is not implemented.
+
+## LocalMCPChatClient Configuration
+
+For [LocalMCPChatClient](https://github.com/shaderjp/LocalMCPChatClient), import [`config/LocalMCPChatClient.mcp.json`](../config/LocalMCPChatClient.mcp.json) from Settings, MCP connections, JSON import.
+
+1. Copy the token from the MCP Server panel.
+2. Store only the token in the Windows user environment variable `D3D12LOOKDEVPT_MCP_TOKEN`.
+3. Fully exit and restart LocalMCPChatClient so it sees the updated environment.
+4. Import the JSON, then run connection test, save, and connect.
+
+The example maps `Authorization: Bearer ${env:D3D12LOOKDEVPT_MCP_TOKEN}` to LocalMCPChatClient's bearer-token environment setting and disables standalone GET. Do not put the token or a pinned `MCP-Protocol-Version` in a tracked file. MCP C# SDK 2.1.0 and this server negotiate the stateless `2026-07-28` protocol automatically.
+
+When both repositories are cloned under the same parent directory, the following script starts the D3D12LookDevPT test host and verifies `tools/list` plus `lookdevpt.get_state` through the real LocalMCPChatClient implementation:
+
+```powershell
+.\Scripts\TestLocalMcpChatClientIntegration.ps1
+```
 
 ## JSON-RPC Flow
 
-Every client should initialize first, keep the returned session id, then send `notifications/initialized`.
+`2026-07-28` is the preferred path. Every request carries its protocol version and client capabilities in `params._meta`, plus matching `MCP-Protocol-Version` and `Mcp-Method` headers. `tools/call`, `resources/read`, and `prompts/get` also carry a matching `Mcp-Name`. No initialization or session header is used.
 
-PowerShell example:
+Every successful modern result carries `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`. `server/discover` reports the supported versions and the tools/resources/prompts capabilities. These modern-only fields are not added to legacy responses.
+
+Discover and call a read tool from PowerShell:
 
 ```powershell
 $endpoint = "http://127.0.0.1:8777/mcp"
 $token = "<token>"
-$headers = @{
+$baseHeaders = @{
   "Authorization" = "Bearer $token"
-  "MCP-Protocol-Version" = "2025-11-25"
+  "Accept" = "application/json, text/event-stream"
+  "MCP-Protocol-Version" = "2026-07-28"
 }
 
-$initBody = @{
+$meta = @{
+  "io.modelcontextprotocol/protocolVersion" = "2026-07-28"
+  "io.modelcontextprotocol/clientInfo" = @{ name = "manual-client"; version = "1.0" }
+  "io.modelcontextprotocol/clientCapabilities" = @{}
+}
+
+$discoverHeaders = $baseHeaders.Clone()
+$discoverHeaders["Mcp-Method"] = "server/discover"
+$discoverBody = @{
   jsonrpc = "2.0"
   id = 1
-  method = "initialize"
-  params = @{
-    protocolVersion = "2025-11-25"
-    capabilities = @{}
-    clientInfo = @{ name = "manual-client"; version = "1.0" }
-  }
+  method = "server/discover"
+  params = @{ _meta = $meta }
 } | ConvertTo-Json -Depth 10 -Compress
 
-$init = Invoke-WebRequest -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json" -Body $initBody
-$sessionId = [string]$init.Headers["MCP-Session-Id"][0]
+Invoke-RestMethod -Uri $endpoint -Method Post -Headers $discoverHeaders -ContentType "application/json" -Body $discoverBody
 
-$sessionHeaders = @{
-  "Authorization" = "Bearer $token"
-  "MCP-Protocol-Version" = "2025-11-25"
-  "MCP-Session-Id" = $sessionId
-}
-
-$initialized = @{
-  jsonrpc = "2.0"
-  method = "notifications/initialized"
-  params = @{}
-} | ConvertTo-Json -Depth 10 -Compress
-
-Invoke-WebRequest -Uri $endpoint -Method Post -Headers $sessionHeaders -ContentType "application/json" -Body $initialized
-```
-
-Call a read tool:
-
-```powershell
+$callHeaders = $baseHeaders.Clone()
+$callHeaders["Mcp-Method"] = "tools/call"
+$callHeaders["Mcp-Name"] = "lookdevpt.get_state"
 $body = @{
   jsonrpc = "2.0"
   id = 2
   method = "tools/call"
   params = @{
+    _meta = $meta
     name = "lookdevpt.get_state"
     arguments = @{}
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
-Invoke-WebRequest -Uri $endpoint -Method Post -Headers $sessionHeaders -ContentType "application/json" -Body $body
+Invoke-RestMethod -Uri $endpoint -Method Post -Headers $callHeaders -ContentType "application/json" -Body $body
 ```
 
-End a session:
+Header values that cannot be represented safely as an HTTP field value use the MCP `=?base64?<payload>?=` sentinel form. The server decodes this form before comparing it with the JSON body.
+
+Legacy clients may continue to use the existing sequence: `initialize`, retain the returned `MCP-Session-Id`, send `notifications/initialized`, then include the session id on later calls. `DELETE /mcp` ends a legacy session; modern `DELETE` is rejected with `405`.
+
+## Resource Subscriptions
+
+`server/discover` advertises `resources: { "subscribe": true, "listChanged": false }`. Open a `subscriptions/listen` request and include the resource URIs of interest in `notifications.resourceSubscriptions`. The first SSE event is always `notifications/subscriptions/acknowledged` and contains only accepted URIs. Later updates use `notifications/resources/updated` with the same subscription id.
+
+This PowerShell example uses `curl.exe` because the response stays open:
 
 ```powershell
-Invoke-WebRequest -Uri $endpoint -Method Delete -Headers $sessionHeaders
+$listenBody = @{
+  jsonrpc = "2.0"
+  id = 30
+  method = "subscriptions/listen"
+  params = @{
+    _meta = $meta
+    notifications = @{
+      resourceSubscriptions = @("lookdevpt://state", "lookdevpt://diagnostics")
+    }
+  }
+} | ConvertTo-Json -Depth 10 -Compress
+
+curl.exe -N $endpoint `
+  -H "Authorization: Bearer $token" `
+  -H "Accept: application/json, text/event-stream" `
+  -H "Content-Type: application/json" `
+  -H "MCP-Protocol-Version: 2026-07-28" `
+  -H "Mcp-Method: subscriptions/listen" `
+  --data-binary $listenBody
 ```
+
+The server sends a comment keepalive every 15 seconds, does not emit SSE event ids, ignores `Last-Event-ID`, drops subscriptions on client disconnect, and sends a final complete result during graceful server shutdown.
 
 ## Tools
 
@@ -250,6 +291,8 @@ Resource templates:
 - `lookdevpt://captures/{id}.png`
 - `lookdevpt://materials/{index}`
 - `lookdevpt://materials/{index}/textures`
+
+Modern discover/list/read results include `cacheScope: "private"` and a `ttlMs` hint. Catalogs and immutable capture IDs use 3,600,000 ms; state uses 33 ms; stats/diagnostics use 100 ms; materials/project/scene/variants/presets use 1,000 ms; capture index/latest use 0 ms. Lists do not issue cursors, and a supplied cursor is rejected.
 
 Prompts:
 
@@ -390,7 +433,7 @@ Set the interactive quality profile and automatic secondary shading budget:
         "targetGpuMs": 14.5
       },
       "finalTaa": true,
-      "sharpenStrength": 0.15,
+      "sharpenStrength": 0.0,
       "referenceSpp": 4096
     }
   }
@@ -638,10 +681,12 @@ Save a project without a dialog:
 
 - `401 Unauthorized`: token mismatch. Copy the token from the ImGui `MCP Server` panel and restart the client connection.
 - `403 Forbidden`: client sent a disallowed `Origin` header.
-- `400 Unsupported MCP-Protocol-Version`: use `2025-11-25` or `2025-06-18`.
-- `400 MCP-Session-Id is required`: call `initialize` first, then send the returned `MCP-Session-Id`.
-- `404 Unknown MCP session`: the session was deleted or the app/server restarted. Initialize again.
-- `405 Method Not Allowed` on `GET`: expected; this server does not implement SSE.
+- `400` / `-32020`: a modern routing header is missing, malformed, or differs from the JSON body. Let the MCP client generate the protocol, method, and name headers.
+- `400` / `-32022`: use `2026-07-28`, `2025-11-25`, or `2025-06-18`; the error data lists the supported versions.
+- `400 MCP-Session-Id is required`: this applies only to legacy traffic; call `initialize` first, then send the returned `MCP-Session-Id`.
+- `404 Unknown MCP session`: the legacy session was deleted, expired after 30 minutes idle, or the app/server restarted. Initialize again.
+- `405 Method Not Allowed` on `GET`: expected. Modern subscriptions use an SSE response to `POST subscriptions/listen`.
+- `405 Method Not Allowed` on modern `DELETE`: expected because modern requests are stateless. `DELETE` is reserved for legacy session termination.
 - Mutation request hangs in `confirm_mutations`: approve or reject it in the ImGui `MCP Server` panel before the request timeout.
 - `MCP mutation queue is full`: wait for pending requests to finish, approve/reject pending mutations, or restart the server.
 - A state/stat read appears stale after a successful mutation: wait 33 ms for state or 100 ms for stats/diagnostics, then read again.
@@ -650,5 +695,8 @@ Save a project without a dialog:
 
 ## References
 
+- [MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [Streamable HTTP transport 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- [Subscriptions 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
 - [MCP lifecycle 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 - [VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)

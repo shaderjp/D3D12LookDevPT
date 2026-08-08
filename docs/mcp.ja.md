@@ -19,12 +19,14 @@ client 側では先に validation を通し、mutation tool を適用し、そ�
 - Endpoint: `http://127.0.0.1:<port>/mcp`
 - Default port: `8777`
 - Bind address: `127.0.0.1` のみ
-- Transport: Streamable HTTP 形式の JSON-RPC over `POST /mcp`
-- 対応 protocol version: `2025-11-25`、`2025-06-18`
+- Transport: Streamable HTTP JSON-RPC と subscription SSE over `POST /mcp`
+- 対応 protocol version: `2026-07-28`、`2025-11-25`、`2025-06-18`
 - 認証: `Authorization: Bearer <token>` が必須
-- Session: `initialize` の response header で `MCP-Session-Id` を返し、以後の request では同じ header が必須
-- Server-Sent Events: 未実装。`GET /mcp` は `405 Method Not Allowed`
-- HTTP request body の上限: 16 MiB
+- modern era（`2026-07-28`）: request は stateless。`initialize` と `MCP-Session-Id` は使用しない
+- legacy era（`2025-11-25`、`2025-06-18`）: `initialize` で `MCP-Session-Id` を作成。session は idle 30 分で失効
+- Server-Sent Events: `POST subscriptions/listen` の response で使用。`GET /mcp` は引き続き `405 Method Not Allowed`
+- HTTP request body の上限: 16 MiB。`Content-Length` と `Transfer-Encoding: chunked` の両方に対応
+- 上限: 同時 connection 64、同時 subscription 16、legacy session 64
 
 Bearer token と MCP 設定は以下に保存されます。
 
@@ -34,7 +36,7 @@ Bearer token と MCP 設定は以下に保存されます。
 
 この file は user-local です。token を `.lookdevpt.json`、README、screenshot、issue comment、commit 済み VS Code 設定に入れないでください。
 
-`Origin` header は absent、`null`、`http://127.0.0.1:*`、`http://localhost:*` だけ許可します。それ以外は `403` になります。
+`Origin` header は absent、または parse 後の host が `127.0.0.1`、`localhost`、`[::1]` の HTTP origin（valid な port は任意）だけ許可します。`Origin: null`、非 loopback の `Host`、その他の origin は `403` になります。
 
 ## サーバーの起動
 
@@ -73,6 +75,8 @@ MCP read は、HTTP thread から renderer / scene data を直接走査せず、
 - `materials`、`project`、`scene/summary`、material variants、presets: scene / project / catalog revision が変わった場合のみ再生成。
 - debug-view、render-mode、action-schema resource: 固定 metadata から on demand で生成。
 
+同じ publication point が `subscriptions/listen` の通知も駆動します。URI と snapshot revision 単位で coalesce するため、state は最大 30 Hz、stats / diagnostics は最大 10 Hz、revision resource は serialized content が変わった場合だけ、capture index / latest は capture 変更時だけ通知します。
+
 mutation 直後の read は、通常 1 回分の refresh interval だけ renderer より遅れることがあります。値を検証する client は、renderer が frame を更新している状態で、その interval 後に `get_state` をもう一度読んでください。mutation、validation、capture は main-thread queue 上で直列化されますが、通常の snapshot read は renderer state の mutation を block しません。
 
 ## VS Code 設定
@@ -96,8 +100,7 @@ VS Code の MCP server 設定は、workspace の `.vscode/mcp.json` または us
       "type": "http",
       "url": "http://127.0.0.1:8777/mcp",
       "headers": {
-        "Authorization": "Bearer ${input:lookdevpt-token}",
-        "MCP-Protocol-Version": "2025-11-25"
+        "Authorization": "Bearer ${input:lookdevpt-token}"
       }
     }
   }
@@ -110,72 +113,110 @@ VS Code の MCP server 設定は、workspace の `.vscode/mcp.json` または us
 
 - VS Code 側の server entry を start する前に、D3D12LookDevPT 本体と MCP server を起動しておきます。
 - ImGui で token を regenerate した場合は、VS Code 側の MCP server entry を restart し、新しい token を入力します。
-- この server は HTTP POST JSON-RPC 対応です。SSE-only の MCP client では利用できません。
+- protocol version と MCP routing header は VS Code に生成させます。`mcp.json` で `MCP-Protocol-Version` を固定しないでください。
+- subscription stream は `POST subscriptions/listen` の response です。deprecated な unsolicited `GET` stream は実装していません。
+
+## LocalMCPChatClient 設定
+
+[LocalMCPChatClient](https://github.com/shaderjp/LocalMCPChatClient) から接続する場合は、[`config/LocalMCPChatClient.mcp.json`](../config/LocalMCPChatClient.mcp.json) を LocalMCPChatClient の「設定」→「MCP接続」→「JSONからインポート」で読み込めます。
+
+1. MCP Server panel の `Copy Token` で token を取得する。
+2. Windows の user 環境変数 `D3D12LOOKDEVPT_MCP_TOKEN` に token だけを設定する。
+3. 環境変数を反映するため LocalMCPChatClient を完全に終了して起動し直す。
+4. JSONをインポートし、「接続テスト」→「保存」→「接続」を実行する。
+
+example 設定は `Authorization: Bearer ${env:D3D12LOOKDEVPT_MCP_TOKEN}` を LocalMCPChatClient の bearer-token 環境変数設定へ変換し、standalone GET を無効にします。token と `MCP-Protocol-Version` は Git 管理ファイルへ直接書かないでください。protocol version は MCP C# SDK 2.1.0 とこの server が `2026-07-28` を自動交渉します。
+
+両リポジトリを同じ親 directory に clone している開発環境では、次の script が D3D12LookDevPT の test host を起動し、実際の LocalMCPChatClient client 実装で `tools/list` と `lookdevpt.get_state` を検証します。
+
+```powershell
+.\Scripts\TestLocalMcpChatClientIntegration.ps1
+```
 
 ## JSON-RPC の流れ
 
-client は最初に `initialize` を呼び、返ってきた session id を保持し、その後 `notifications/initialized` を送ります。
+推奨経路は `2026-07-28` です。各 request の `params._meta` に protocol version と client capabilities を入れ、それと一致する `MCP-Protocol-Version`、`Mcp-Method` header を送ります。`tools/call`、`resources/read`、`prompts/get` では一致する `Mcp-Name` も必要です。initialize と session header は使いません。
 
-PowerShell 例:
+modern の successful result には `resultType: "complete"` と `_meta["io.modelcontextprotocol/serverInfo"]` が入ります。`server/discover` は対応 version と tools / resources / prompts capability を返します。これらの modern 専用 field は legacy response には追加しません。
+
+PowerShell で discover と read tool を呼ぶ例:
 
 ```powershell
 $endpoint = "http://127.0.0.1:8777/mcp"
 $token = "<token>"
-$headers = @{
+$baseHeaders = @{
   "Authorization" = "Bearer $token"
-  "MCP-Protocol-Version" = "2025-11-25"
+  "Accept" = "application/json, text/event-stream"
+  "MCP-Protocol-Version" = "2026-07-28"
 }
 
-$initBody = @{
+$meta = @{
+  "io.modelcontextprotocol/protocolVersion" = "2026-07-28"
+  "io.modelcontextprotocol/clientInfo" = @{ name = "manual-client"; version = "1.0" }
+  "io.modelcontextprotocol/clientCapabilities" = @{}
+}
+
+$discoverHeaders = $baseHeaders.Clone()
+$discoverHeaders["Mcp-Method"] = "server/discover"
+$discoverBody = @{
   jsonrpc = "2.0"
   id = 1
-  method = "initialize"
-  params = @{
-    protocolVersion = "2025-11-25"
-    capabilities = @{}
-    clientInfo = @{ name = "manual-client"; version = "1.0" }
-  }
+  method = "server/discover"
+  params = @{ _meta = $meta }
 } | ConvertTo-Json -Depth 10 -Compress
 
-$init = Invoke-WebRequest -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json" -Body $initBody
-$sessionId = [string]$init.Headers["MCP-Session-Id"][0]
+Invoke-RestMethod -Uri $endpoint -Method Post -Headers $discoverHeaders -ContentType "application/json" -Body $discoverBody
 
-$sessionHeaders = @{
-  "Authorization" = "Bearer $token"
-  "MCP-Protocol-Version" = "2025-11-25"
-  "MCP-Session-Id" = $sessionId
-}
-
-$initialized = @{
-  jsonrpc = "2.0"
-  method = "notifications/initialized"
-  params = @{}
-} | ConvertTo-Json -Depth 10 -Compress
-
-Invoke-WebRequest -Uri $endpoint -Method Post -Headers $sessionHeaders -ContentType "application/json" -Body $initialized
-```
-
-read tool の呼び出し:
-
-```powershell
+$callHeaders = $baseHeaders.Clone()
+$callHeaders["Mcp-Method"] = "tools/call"
+$callHeaders["Mcp-Name"] = "lookdevpt.get_state"
 $body = @{
   jsonrpc = "2.0"
   id = 2
   method = "tools/call"
   params = @{
+    _meta = $meta
     name = "lookdevpt.get_state"
     arguments = @{}
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
-Invoke-WebRequest -Uri $endpoint -Method Post -Headers $sessionHeaders -ContentType "application/json" -Body $body
+Invoke-RestMethod -Uri $endpoint -Method Post -Headers $callHeaders -ContentType "application/json" -Body $body
 ```
 
-session の終了:
+HTTP field value として安全に表せない header value は MCP の `=?base64?<payload>?=` sentinel 形式を使います。server は JSON body と比較する前にこの形式を decode します。
+
+legacy client は従来どおり `initialize`、返された `MCP-Session-Id` の保持、`notifications/initialized`、以後の call への session id 付与という順序を利用できます。`DELETE /mcp` は legacy session を終了し、modern の `DELETE` は `405` になります。
+
+## Resource subscription
+
+`server/discover` は `resources: { "subscribe": true, "listChanged": false }` を公開します。`subscriptions/listen` の `notifications.resourceSubscriptions` に必要な URI を指定してください。最初の SSE event は必ず `notifications/subscriptions/acknowledged` で、server が受理した URI だけを含みます。以後の更新は同じ subscription id を持つ `notifications/resources/updated` です。
+
+response が開いたままになるため、次の PowerShell 例では `curl.exe` を使います。
 
 ```powershell
-Invoke-WebRequest -Uri $endpoint -Method Delete -Headers $sessionHeaders
+$listenBody = @{
+  jsonrpc = "2.0"
+  id = 30
+  method = "subscriptions/listen"
+  params = @{
+    _meta = $meta
+    notifications = @{
+      resourceSubscriptions = @("lookdevpt://state", "lookdevpt://diagnostics")
+    }
+  }
+} | ConvertTo-Json -Depth 10 -Compress
+
+curl.exe -N $endpoint `
+  -H "Authorization: Bearer $token" `
+  -H "Accept: application/json, text/event-stream" `
+  -H "Content-Type: application/json" `
+  -H "MCP-Protocol-Version: 2026-07-28" `
+  -H "Mcp-Method: subscriptions/listen" `
+  --data-binary $listenBody
 ```
+
+server は 15 秒ごとに comment keepalive を送り、SSE event id は発行せず、`Last-Event-ID` を使用しません。client 切断時に subscription を破棄し、server の graceful shutdown 時は complete result を送ります。
 
 ## Tools
 
@@ -250,6 +291,8 @@ Resource templates:
 - `lookdevpt://captures/{id}.png`
 - `lookdevpt://materials/{index}`
 - `lookdevpt://materials/{index}/textures`
+
+modern の discover / list / read result は `cacheScope: "private"` と `ttlMs` hint を返します。catalog と immutable capture ID は 3,600,000 ms、state は 33 ms、stats / diagnostics は 100 ms、materials / project / scene / variants / presets は 1,000 ms、capture index / latest は 0 ms です。list は cursor を発行せず、client が cursor を送った場合は拒否します。
 
 Prompts:
 
@@ -390,7 +433,7 @@ interactive quality profile と automatic secondary shading budget の設定:
         "targetGpuMs": 14.5
       },
       "finalTaa": true,
-      "sharpenStrength": 0.15,
+      "sharpenStrength": 0.0,
       "referenceSpp": 4096
     }
   }
@@ -638,10 +681,12 @@ dialog なしで project 保存:
 
 - `401 Unauthorized`: token が一致していません。ImGui の `MCP Server` panel から token を copy し、client connection を再起動してください。
 - `403 Forbidden`: client が許可されていない `Origin` header を送っています。
-- `400 Unsupported MCP-Protocol-Version`: `2025-11-25` または `2025-06-18` を使ってください。
-- `400 MCP-Session-Id is required`: 最初に `initialize` を呼び、返ってきた `MCP-Session-Id` を送ってください。
-- `404 Unknown MCP session`: session が削除されたか、app/server が再起動されています。再度 initialize してください。
-- `GET` の `405 Method Not Allowed`: 想定通りです。この server は SSE を実装していません。
+- `400` / `-32020`: modern routing header が不足、malformed、または JSON body と一致していません。protocol / method / name header は MCP client に生成させてください。
+- `400` / `-32022`: `2026-07-28`、`2025-11-25`、`2025-06-18` のいずれかを使ってください。対応 version は error data にも入ります。
+- `400 MCP-Session-Id is required`: legacy traffic だけに該当します。最初に `initialize` を呼び、返ってきた `MCP-Session-Id` を送ってください。
+- `404 Unknown MCP session`: legacy session が削除された、idle 30 分で失効した、または app/server が再起動されています。再度 initialize してください。
+- `GET` の `405 Method Not Allowed`: 想定通りです。modern subscription は `POST subscriptions/listen` の SSE response を使います。
+- modern `DELETE` の `405 Method Not Allowed`: modern request は stateless なので想定通りです。`DELETE` は legacy session 終了専用です。
 - `confirm_mutations` で mutation request が止まる: timeout 前に ImGui の `MCP Server` panel で Approve / Reject してください。
 - `MCP mutation queue is full`: pending request が終わるのを待つか、pending mutation を approve/reject するか、server を再起動してください。
 - mutation 成功直後の state / stats read が古く見える: state は 33 ms、stats / diagnostics は 100 ms 待ってから再度 read してください。
@@ -650,5 +695,8 @@ dialog なしで project 保存:
 
 ## References
 
+- [MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [Streamable HTTP transport 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- [Subscriptions 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
 - [MCP lifecycle 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 - [VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
